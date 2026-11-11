@@ -50,17 +50,18 @@ def contains_seq(hay, needle):
 def reference(task_dir):
     env = {}
     for line in open(os.path.join(task_dir, 'task.env')):
-        m = re.match(r'^(ABAP_TASKS)=(.*)$', line.strip())
+        m = re.match(r'^(ABAP_TASKS|TASK_UID)=(.*)$', line.strip())
         if m:
             env[m.group(1)] = m.group(2).strip().strip("'\"")
     root, tid = env.get('ABAP_TASKS'), os.path.basename(os.path.normpath(task_dir))
     if not root:
         raise RuntimeError('task.env has no ABAP_TASKS')
+    uid = env.get('TASK_UID')   # versioned tasks (v2.5+): task dir is <id>-u<n>-e<E>, the package keys by id@n
     for line in open(os.path.join(root, 'private', 'abap-tasks', 'tasks.jsonl')):
         t = json.loads(line)
-        if t['id'] == tid:
+        if (t.get('uid') == uid) if uid else (t['id'] == tid):
             h = t['hole_span']
-            data = open(os.path.join(root, 'private', 'hidden', tid, '.grader', 'pristine', t['file']), 'rb').read()
+            data = open(os.path.join(root, 'private', 'hidden', uid or tid, '.grader', 'pristine', t['file']), 'rb').read()
             body = data[h['start']:h['end']].decode('utf-8', 'replace')
             before = data[:h['start']].decode('utf-8', 'replace').rstrip('\n').split('\n')
             after = data[h['end']:].decode('utf-8', 'replace').lstrip('\n').split('\n')

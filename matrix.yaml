@@ -50,6 +50,10 @@ executors:
   # The same full UD-IQ4_XS on a cloud pod (RTX PRO 6000, MTP + n-gram, 192K, -np 1), reached from i5 through an ssh tunnel:
   #   CUSTOM_BASE_URL=http://127.0.0.1:18090/v1 CUSTOM_CONTEXT_WINDOW=190000 BENCH_TIME_SCALE=1 BENCH_RECORD=1 bin/bench.sh custom-qwen38fn-iq4-cloud1-claude
   - {id: custom-qwen38fn-iq4-cloud1-claude, provider: custom, model: qwen3.8-flash-next-iq4xs, harness: claude, effort: xhigh}
+  # Kimi K3.1 Pro through the Kimi coding endpoint (Anthropic-compatible; 1M context; thinking always on, effort low|high|max).
+  # The alias kimi-for-coding is K2.8 Preview, not K3.x: always use the explicit id. The key stays outside the sandbox (proxy):
+  #   CUSTOM_BASE_URL=https://api.kimi.com/coding/v1 CUSTOM_API_KEY=$(cat ~/dev/.env.kimi) CUSTOM_CONTEXT_WINDOW=1000000 BENCH_TIME_SCALE=1 BENCH_RECORD=1 bin/bench.sh custom-kimi-k31pro-claude
+  - {id: custom-kimi-k31pro-claude, provider: custom, model: k3.1-pro, harness: claude, effort: high}
   # ISTA-DASLab GSQ-RCO-Coder (256/512 experts, ~3.5 bpw) cut to 224 by cnm, on i7 (~35 tok/s decode):
   #   CUSTOM_BASE_URL=http://192.168.8.107:8081/v1 CUSTOM_CONTEXT_WINDOW=190000 BENCH_TIME_SCALE=5 bin/bench.sh custom-qwen38fn-k224-i7-claude
   - {id: custom-qwen38fn-k224-i7-claude, provider: custom, model: qwen3.8-flash-next-dslab-k224, harness: claude, effort: xhigh}
