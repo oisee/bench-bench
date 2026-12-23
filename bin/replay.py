@@ -118,7 +118,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("traffic")
     ap.add_argument("--steps", default="all", help="seq numbers: 3,10-12,17 or all")
-    ap.add_argument("--base-url", help="model server origin, e.g. http://192.168.8.107:8081 (no /v1)")
+    ap.add_argument("--base-url", help="model server origin, e.g. http://<i7>:8081 (no /v1)")
     ap.add_argument("--model")
     ap.add_argument("--max-tokens", type=int, help="cap on the reply (default: the recorded request's max_tokens; "
                     "at least 4096, since lower caps cut long edits)")
