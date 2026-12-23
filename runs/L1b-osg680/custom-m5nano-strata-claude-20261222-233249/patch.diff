@@ -1,0 +1,166 @@
+diff --git a/tools/gogen/frontend.mjs b/tools/gogen/frontend.mjs
+index ba3b7bf..0cf9061 100644
+--- a/tools/gogen/frontend.mjs
++++ b/tools/gogen/frontend.mjs
+@@ -734,6 +734,7 @@ const NATIVE = new Map([
+   ["CL_ABAP_GZIP=>COMPRESS_BINARY", {fn: "abap.DeflateRaw", args: ["RAW_IN:xstring", "&GZIP_OUT:xstring", "&GZIP_OUT_LEN:i"]}],
+   ["CL_ABAP_GZIP=>DECOMPRESS_BINARY", {fn: "abap.InflateRaw", args: ["GZIP_IN:xstring", "&RAW_OUT:xstring", "&RAW_OUT_LEN:i"]}],
+   ["CL_HTTP_UTILITY=>IF_HTTP_UTILITY~ENCODE_BASE64", {fn: "abap.EncodeBase64", args: ["UNENCODED:string"]}],
++  ["CL_HTTP_UTILITY=>IF_HTTP_UTILITY~DECODE_BASE64", {fn: "abap.DecodeBase64", args: ["ENCODED:string"]}],
+   // Native application host: the browser implementation of these classic
+   // frontend services is intentionally inert. In a compiled command the
+   // frontend is the local machine, so files and directories map to the OS.
+diff --git a/tools/gogen/go/abap/b64decode_test.go b/tools/gogen/go/abap/b64decode_test.go
+index c690cca..725573d 100644
+--- a/tools/gogen/go/abap/b64decode_test.go
++++ b/tools/gogen/go/abap/b64decode_test.go
+@@ -19,3 +19,31 @@ func TestDecodeXBase64(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestDecodeBase64(t *testing.T) {
++	for _, tc := range []struct{ encoded, want string }{
++		{"QcOp8J+YgFo=", "Aé😀Z"},
++		{"4iih", "�(�"},
++		{"4ICA", "���"},
++		{"7aCA", "���"},
++		{"9JCAgA==", "����"},
++		{"4oA=", "�"},
++		{"b2v/ZmluZQ==", "ok�fine"},
++		{"gL8=", "��"},
++		{"YWJhcA", "abap"},
++		{"YWJhcA==", "abap"},
++		{"Y WJ@hcA==", "abap"},
++		{"--__", "���"},
++	} {
++		if got := DecodeBase64(&Session{}, tc.encoded); got != tc.want {
++			t.Errorf("DecodeBase64(%q) = %q, want %q", tc.encoded, got, tc.want)
++		}
++	}
++}
++
++func TestDecodeBase64Length(t *testing.T) {
++	// Strlen uses the runtime's UTF-16 units: A + é + 😀 (two units) + Z.
++	if got := Strlen(DecodeBase64(&Session{}, "QcOp8J+YgFo=")); got != 5 {
++		t.Errorf("strlen(decode_base64(...)) = %d, want 5", got)
++	}
++}
+diff --git a/tools/gogen/go/abap/http_utility.go b/tools/gogen/go/abap/http_utility.go
+index 719b1a7..a1263e1 100644
+--- a/tools/gogen/go/abap/http_utility.go
++++ b/tools/gogen/go/abap/http_utility.go
+@@ -1,5 +1,7 @@
+ package abap
+ 
++import "osg/gogen/nodeutf8"
++
+ // EncodeBase64 is cl_http_utility=>encode_base64: Buffer.from(text), its
+ // UTF-8 bytes, as base64 (open-abap-core's kernel lines; authenticate's
+ // Basic header). A system converts the text in its own code page first;
+@@ -7,3 +9,10 @@ package abap
+ func EncodeBase64(s *Session, unencoded string) string {
+ 	return EncodeXBase64(s, unencoded)
+ }
++
++// DecodeBase64 is cl_http_utility=>decode_base64: Buffer.from(encoded, "base64")
++// followed by Buffer.toString(). The binary decoder keeps Node's lenient Base64
++// rules; nodeutf8 supplies the UTF-8 replacement characters of the text view.
++func DecodeBase64(s *Session, encoded string) string {
++	return nodeutf8.Decode(DecodeXBase64(s, encoded))
++}
+diff --git a/tools/gogen/go/nodeutf8/nodeutf8.go b/tools/gogen/go/nodeutf8/nodeutf8.go
+new file mode 100644
+index 0000000..60daedf
+--- /dev/null
++++ b/tools/gogen/go/nodeutf8/nodeutf8.go
+@@ -0,0 +1,60 @@
++// Package nodeutf8 interprets bytes as the text Node produces for a Buffer.
++package nodeutf8
++
++import "strings"
++
++// Decode is Buffer.from(bytes).toString(): valid UTF-8 is preserved, and each
++// maximal subpart of an ill-formed sequence becomes one U+FFFD. In particular,
++// this is not strings.ToValidUTF8, which replaces a whole run of bad bytes.
++func Decode(b string) string {
++	var sb strings.Builder
++	var cp rune
++	need, seen := 0, 0
++	lower, upper := byte(0x80), byte(0xBF)
++	for i := 0; i < len(b); i++ {
++		c := b[i]
++		if need == 0 {
++			switch {
++			case c <= 0x7F:
++				sb.WriteByte(c)
++			case c >= 0xC2 && c <= 0xDF:
++				need, cp = 1, rune(c&0x1F)
++			case c >= 0xE0 && c <= 0xEF:
++				if c == 0xE0 {
++					lower = 0xA0
++				} else if c == 0xED {
++					upper = 0x9F
++				}
++				need, cp = 2, rune(c&0x0F)
++			case c >= 0xF0 && c <= 0xF4:
++				if c == 0xF0 {
++					lower = 0x90
++				} else if c == 0xF4 {
++					upper = 0x8F
++				}
++				need, cp = 3, rune(c&0x07)
++			default:
++				sb.WriteRune('�')
++			}
++			continue
++		}
++		if c < lower || c > upper {
++			need, seen, cp = 0, 0, 0
++			lower, upper = 0x80, 0xBF
++			sb.WriteRune('�')
++			i-- // the byte is read again as the start of a sequence
++			continue
++		}
++		lower, upper = 0x80, 0xBF
++		cp = cp<<6 | rune(c&0x3F)
++		seen++
++		if seen == need {
++			sb.WriteRune(cp)
++			need, seen, cp = 0, 0, 0
++		}
++	}
++	if need != 0 {
++		sb.WriteRune('�')
++	}
++	return sb.String()
++}
+diff --git a/tools/gogen/go/nodeutf8/nodeutf8_test.go b/tools/gogen/go/nodeutf8/nodeutf8_test.go
+new file mode 100644
+index 0000000..d6fbc28
+--- /dev/null
++++ b/tools/gogen/go/nodeutf8/nodeutf8_test.go
+@@ -0,0 +1,23 @@
++package nodeutf8
++
++import "testing"
++
++func TestDecode(t *testing.T) {
++	for _, tc := range []struct{ name, bytes, want string }{
++		{"ascii", "abap", "abap"},
++		{"valid multibyte", "A\xc3\xa9\xf0\x9f\x98\x80Z", "Aé😀Z"},
++		{"invalid continuation", "\xe2(\xa1", "�(�"},
++		{"overlong code point", "\xe0\x80\x80", "���"},
++		{"surrogate", "\xed\xa0\x80", "���"},
++		{"out of range", "\xf4\x90\x80\x80", "����"},
++		{"incomplete sequence", "\xe2\x80", "�"},
++		{"valid text around malformed bytes", "ok\xff fine", "ok� fine"},
++		{"each invalid byte", "\x80\xbf", "��"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := Decode(tc.bytes); got != tc.want {
++				t.Errorf("Decode(%x) = %q, want %q", tc.bytes, got, tc.want)
++			}
++		})
++	}
++}

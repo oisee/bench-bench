@@ -1,0 +1,60 @@
+diff --git a/tools/sql-literals.mjs b/tools/sql-literals.mjs
+index 70787f8..7e1743b 100644
+--- a/tools/sql-literals.mjs
++++ b/tools/sql-literals.mjs
+@@ -26,7 +26,54 @@
+  *  touched: a column name, a keyword and the spacing of the statement mean
+  *  what they meant. */
+ export function trimLiterals(sql) {
+-  return sql.replace(/'((?:[^']|'')*)'/g, (m, inner) => "'" + inner.replace(/ +$/, "") + "'");
++  if (sql.indexOf("'") === -1) return sql;
++  const parts = [];
++  let pos = 0;
++  let i = 0;
++  const len = sql.length;
++  while (i < len) {
++    const open = sql.indexOf("'", i);
++    if (open === -1) break;
++    // Scan one literal, treating a doubled quote as data. This is the
++    // iteration the old /'((?:[^']|'')*)'/g did, but without a regex
++    // engine: that one overflows the stack on a literal of roughly
++    // 15 million characters, which is a real write, not a test case.
++    let j = open + 1;
++    let lastPair = -1;
++    let close = -1;
++    while (true) {
++      const q = sql.indexOf("'", j);
++      if (q === -1) break;
++      if (q + 1 < len && sql[q + 1] === "'") {
++        lastPair = q;
++        j = q + 2;
++        continue;
++      }
++      close = q;
++      break;
++    }
++    if (close === -1) {
++      if (lastPair === -1) {
++        // No closing quote: this quote is ordinary text, and a later
++        // quote may still open a literal.
++        i = open + 1;
++        continue;
++      }
++      // The greedy scan ran off the end inside a doubled quote, so the
++      // match ends at the first quote of the last doubled pair, as the
++      // regex backtracked to -- and scanning resumes at its second quote.
++      close = lastPair;
++    }
++    parts.push(sql.slice(pos, open));
++    let end = close;
++    while (end > open + 1 && sql[end - 1] === " ") end--;
++    parts.push("'", sql.slice(open + 1, end), "'");
++    i = close + 1;
++    pos = i;
++  }
++  if (parts.length === 0) return sql;
++  parts.push(sql.slice(pos));
++  return parts.join("");
+ }
+ 
+ /**

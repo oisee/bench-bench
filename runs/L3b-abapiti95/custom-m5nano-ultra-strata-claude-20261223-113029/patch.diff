@@ -1,0 +1,33 @@
+diff --git a/.tmp-object-repro/probe.ts b/.tmp-object-repro/probe.ts
+new file mode 100644
+index 0000000..87ffec0
+--- /dev/null
++++ b/.tmp-object-repro/probe.ts
+@@ -0,0 +1,20 @@
++function takes(value: { a: number; b: string }) {
++  return value.a;
++}
++
++function returns(): { a: number; b: string } {
++  return { a: 5, b: "r" };
++}
++
++export function run() {
++  let value = { a: 1, b: "x" };
++  value = { b: "y", a: 2 };
++  takes({ a: 3, b: "z" });
++  const nested = { inner: { a: 4, b: "n" } };
++  const returned = returns();
++  const optional: { a?: number } = {};
++  const union: { a: number } | { b: string } = { b: "u" };
++  const readonlyView: Readonly<{ a: number; b: string }> = { a: 6, b: "ro" };
++  const record: Record<string, number> = { a: 7, b: 8 };
++  return [value.a, nested.inner.a, returned.a, optional.a, union, readonlyView.a, record.a];
++}
+diff --git a/.tmp-object-repro/tsconfig.json b/.tmp-object-repro/tsconfig.json
+new file mode 100644
+index 0000000..4f45002
+--- /dev/null
++++ b/.tmp-object-repro/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions":{"strict":true,"target":"es2020"},"files":["probe.ts"]}

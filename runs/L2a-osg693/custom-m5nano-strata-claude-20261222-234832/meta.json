@@ -1,0 +1,15 @@
+{
+  "harness": "claude",
+  "provider": "custom",
+  "model": "nemochonk-compact",
+  "effort": "high",
+  "round": "4",
+  "harness_version": "2.1.288 (Claude Code)",
+  "started_at": "2026-12-22T23:48:35+00:00",
+  "net_policy": "open",
+  "finished_at": "2026-12-23T00:03:24+00:00",
+  "exit_code": "0",
+  "protocol": "time-scaled-v1",
+  "time_scale": "5",
+  "time_limit_s": 13500
+}

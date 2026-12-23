@@ -1,0 +1,32 @@
+{
+  "status": "FAILED",
+  "f2p": [
+    {
+      "cmd": "go test -count=1 ./hir/abap/",
+      "rc": 1
+    }
+  ],
+  "p2p": [
+    {
+      "cmd": "go test -count=1 ./hir/",
+      "rc": 0
+    }
+  ],
+  "patch_lines": 922,
+  "task": "L2b-abapiti87",
+  "level": "L2",
+  "executor": "custom-m5nano-strata-claude",
+  "harness": "claude",
+  "provider": "custom",
+  "model": "nemochonk-compact",
+  "effort": "high",
+  "agent_exit": 143,
+  "duration_s": 9017,
+  "stop": "OPERATOR",
+  "leak_suspect": false,
+  "harness_version": "2.1.288 (Claude Code)",
+  "net_policy": "open",
+  "protocol": "time-scaled-v1",
+  "internal_review_rounds": 0,
+  "operator_note": "stopped by the run driver's time box at 9,000 s (150 min), below the bench limit of 13,500 s; graded on the tree at that moment"
+}

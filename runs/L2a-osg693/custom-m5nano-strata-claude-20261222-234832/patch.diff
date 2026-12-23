@@ -1,0 +1,357 @@
+diff --git a/tools/gogen/emit-go.mjs b/tools/gogen/emit-go.mjs
+index 165c026..69627bd 100644
+--- a/tools/gogen/emit-go.mjs
++++ b/tools/gogen/emit-go.mjs
+@@ -2320,6 +2320,7 @@ function conv(e, ctx) {
+     case "c2n":
+       if (to === "f") return `abap.ParseF(${x})`;
+       if (to === "i") return `abap.ParseI(${x})`;
++      if (to === "int8") return `abap.ParseI8(${x})`;
+       break;
+     default: break;
+   }
+diff --git a/tools/gogen/emit-js.mjs b/tools/gogen/emit-js.mjs
+index 67206f9..2b9e452 100644
+--- a/tools/gogen/emit-js.mjs
++++ b/tools/gogen/emit-js.mjs
+@@ -1148,6 +1148,7 @@ function conv(e, ctx) {
+     case "c2n":
+       if (to === "f") return `abap.ParseF(${x})`;
+       if (to === "i") return `abap.ParseI(${x})`;
++      if (to === "int8") return `abap.ParseI8(${x})`;
+       break;
+     default: break;
+   }
+diff --git a/tools/gogen/frontend.mjs b/tools/gogen/frontend.mjs
+index 04694d4..b53c4a3 100644
+--- a/tools/gogen/frontend.mjs
++++ b/tools/gogen/frontend.mjs
+@@ -6461,12 +6461,13 @@ function datasetStatement(node, ctx, text) {
+   // GET DATASET's name is a Target in the grammar, read here like a source
+   const source = (n, to) => convert(isExpr(n, Expressions.Target) ? lvalue(n, ctx) : sourceOperand(n, ctx), to);
+   const target = (n) => convert(lvalue(n, ctx), {k: "data"});
+-  // a position or length from a number; a character operand would need a
+-  // conversion the Go emitter has no rule for (c/n/string -> int8), and an
+-  // Error there fails the whole program, so it is refused here, in one method
++  // a position or length from a number; character operands can use the same
++  // checked numeric conversion as an assignment when the target is int8
+   const number = (n, to, what) => {
+     const v = isExpr(n, Expressions.Target) ? lvalue(n, ctx) : sourceOperand(n, ctx);
+-    if (!["i", "int8", "p", "f"].includes(v.type.k)) throw new Unsupported(`${what} of type ${v.type.k}`);
++    const numericOperand = ["i", "int8", "p", "f"].includes(v.type.k)
++      || (to.k === "int8" && ["c", "string", "n"].includes(v.type.k));
++    if (!numericOperand) throw new Unsupported(`${what} of type ${v.type.k}`);
+     return convert(v, to);
+   };
+   if (isStmt(node, Statements.OpenDataset)) {
+diff --git a/tools/gogen/go/abap/conv.go b/tools/gogen/go/abap/conv.go
+index 17c7e05..cac13b5 100644
+--- a/tools/gogen/go/abap/conv.go
++++ b/tools/gogen/go/abap/conv.go
+@@ -195,6 +195,53 @@ func ParseI(v string) int32 {
+ 	return int32(n)
+ }
+ 
++// ParseI8 converts a character value to int8 without going through a float.
++// The whole part is kept as at most 19 digits, so both int64 endpoints and a
++// rounding carry at either boundary are checked exactly.
++func ParseI8(v string) int64 {
++	t := strings.Trim(v, " ")
++	if t == "" {
++		return 0
++	}
++	neg := false
++	if t[0] == '+' || t[0] == '-' {
++		neg = t[0] == '-'
++		t = t[1:]
++	}
++	if !decimalDigits(t) {
++		panic(ArithmeticError{Class: "CX_SY_CONVERSION_NO_NUMBER", Op: "c->int8"})
++	}
++	whole, frac := t, ""
++	if i := strings.IndexByte(t, '.'); i >= 0 {
++		whole, frac = t[:i], t[i+1:]
++	}
++	whole = strings.TrimLeft(whole, "0")
++	if len(whole) > 19 {
++		panic(ArithmeticError{Class: "CX_SY_CONVERSION_OVERFLOW", Op: "c->int8"})
++	}
++	var n uint64
++	for i := 0; i < len(whole); i++ {
++		n = n*10 + uint64(whole[i]-'0')
++	}
++	if frac != "" && frac[0] >= '5' {
++		n++
++	}
++	limit := uint64(math.MaxInt64)
++	if neg {
++		limit++
++	}
++	if n > limit {
++		panic(ArithmeticError{Class: "CX_SY_CONVERSION_OVERFLOW", Op: "c->int8"})
++	}
++	if neg && n == uint64(math.MaxInt64)+1 {
++		return math.MinInt64
++	}
++	if neg {
++		return -int64(n)
++	}
++	return int64(n)
++}
++
+ // I8ToI and F2I8: int8 into i with an overflow check, f into int8 rounded.
+ func I8ToI(v int64) int32 { return check(v, "int8->i") }
+ 
+diff --git a/tools/gogen/go/abap/conv_test.go b/tools/gogen/go/abap/conv_test.go
+new file mode 100644
+index 0000000..8919e7b
+--- /dev/null
++++ b/tools/gogen/go/abap/conv_test.go
+@@ -0,0 +1,71 @@
++package abap
++
++import (
++	"strconv"
++	"testing"
++)
++
++func parseI8Result(v string) (out string) {
++	defer func() {
++		if r := recover(); r != nil {
++			e, ok := r.(ArithmeticError)
++			if !ok {
++				panic(r)
++			}
++			out = e.Class
++		}
++	}()
++	return strconv.FormatInt(ParseI8(v), 10)
++}
++
++func TestMoveDataStringToInt8(t *testing.T) {
++	var got int64
++	text := " -2.5 "
++	MoveData(Data{P: &got, T: TInt8}, Data{P: &text, T: TString})
++	if got != -3 {
++		t.Fatalf("generic string to int8 = %d, want -3", got)
++	}
++}
++
++func TestParseI8ExactDecimalAndRange(t *testing.T) {
++	cases := []struct {
++		in   string
++		want string
++	}{
++		{"", "0"},
++		{"   ", "0"},
++		{"  +42  ", "42"},
++		{"-42", "-42"},
++		{"2.49", "2"},
++		{"2.5", "3"},
++		{"-2.5", "-3"},
++		{".5", "1"},
++		{"-.5", "-1"},
++		{"5.", "5"},
++		{"0002.500", "3"},
++		{"9223372036854775807", "9223372036854775807"},
++		{"-9223372036854775808", "-9223372036854775808"},
++		{"9223372036854775807.4", "9223372036854775807"},
++		{"-9223372036854775808.4", "-9223372036854775808"},
++		{"9223372036854775807.5", "CX_SY_CONVERSION_OVERFLOW"},
++		{"-9223372036854775808.5", "CX_SY_CONVERSION_OVERFLOW"},
++		{"9223372036854775808", "CX_SY_CONVERSION_OVERFLOW"},
++		{"-9223372036854775809", "CX_SY_CONVERSION_OVERFLOW"},
++		{"999999999999999999999999", "CX_SY_CONVERSION_OVERFLOW"},
++		{"abc", "CX_SY_CONVERSION_NO_NUMBER"},
++		{"1.2.3", "CX_SY_CONVERSION_NO_NUMBER"},
++		{"1E3", "CX_SY_CONVERSION_NO_NUMBER"},
++		{"--1", "CX_SY_CONVERSION_NO_NUMBER"},
++		{"+-1", "CX_SY_CONVERSION_NO_NUMBER"},
++		{"12-", "CX_SY_CONVERSION_NO_NUMBER"},
++		{"- 12", "CX_SY_CONVERSION_NO_NUMBER"},
++		{".", "CX_SY_CONVERSION_NO_NUMBER"},
++		{"+", "CX_SY_CONVERSION_NO_NUMBER"},
++		{"1 2", "CX_SY_CONVERSION_NO_NUMBER"},
++	}
++	for _, tc := range cases {
++		if got := parseI8Result(tc.in); got != tc.want {
++			t.Errorf("ParseI8(%q) = %s, want %s", tc.in, got, tc.want)
++		}
++	}
++}
+diff --git a/tools/gogen/go/abap/move.go b/tools/gogen/go/abap/move.go
+index 5e2a9dd..ba5217e 100644
+--- a/tools/gogen/go/abap/move.go
++++ b/tools/gogen/go/abap/move.go
+@@ -92,6 +92,10 @@ func MoveData(dst, src Data) {
+ 			*dst.P.(*int64) = *src.P.(*int64)
+ 			return
+ 		}
++		if sk == 'C' || sk == 'g' || sk == 'N' {
++			*dst.P.(*int64) = ParseI8(*src.P.(*string))
++			return
++		}
+ 	case 'g':
+ 		p := dst.P.(*string)
+ 		switch sk {
+diff --git a/tools/gogen/int8-conversion.test.mjs b/tools/gogen/int8-conversion.test.mjs
+new file mode 100644
+index 0000000..d65fa42
+--- /dev/null
++++ b/tools/gogen/int8-conversion.test.mjs
+@@ -0,0 +1,114 @@
++import {test} from "node:test";
++import assert from "node:assert/strict";
++import {spawnSync} from "node:child_process";
++import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from "node:fs";
++import {tmpdir} from "node:os";
++import {basename, dirname, join} from "node:path";
++import {fileURLToPath, pathToFileURL} from "node:url";
++import {compileProgram} from "./frontend.mjs";
++import {emitGo} from "./emit-go.mjs";
++import {emitJs} from "./emit-js.mjs";
++import {AbapError, ParseI8, MoveData, TInt8, TString} from "./js/abap.mjs";
++import {libraryPath} from "../osd-lib-path.mjs";
++
++const here = dirname(fileURLToPath(import.meta.url));
++const root = join(here, "..", "..");
++
++const values = [
++  ["", "0"], ["   ", "0"], ["  +42  ", "42"], ["-42", "-42"],
++  ["2.49", "2"], ["2.5", "3"], ["-2.5", "-3"], [".5", "1"], ["-.5", "-1"],
++  ["5.", "5"], ["0002.500", "3"],
++  ["9223372036854775807", "9223372036854775807"],
++  ["-9223372036854775808", "-9223372036854775808"],
++  ["9223372036854775807.4", "9223372036854775807"],
++  ["-9223372036854775808.4", "-9223372036854775808"],
++  ["9223372036854775807.5", "OV"], ["-9223372036854775808.5", "OV"],
++  ["9223372036854775808", "OV"], ["-9223372036854775809", "OV"],
++  ["999999999999999999999999", "OV"],
++  ["abc", "NN"], ["1.2.3", "NN"], ["1E3", "NN"], ["--1", "NN"],
++  ["+-1", "NN"], ["12-", "NN"], ["- 12", "NN"], [".", "NN"], ["+", "NN"], ["1 2", "NN"],
++];
++
++test("ParseI8 preserves exact int64 values and reports conversion classes", () => {
++  for (const [input, expected] of values) {
++    if (expected === "OV" || expected === "NN") {
++      assert.throws(() => ParseI8(input), (e) => e instanceof AbapError
++        && e.cls === (expected === "OV" ? "CX_SY_CONVERSION_OVERFLOW" : "CX_SY_CONVERSION_NO_NUMBER"), input);
++    } else {
++      assert.equal(ParseI8(input), BigInt(expected), input);
++    }
++  }
++});
++
++test("generic string-to-int8 moves use the same exact conversion", () => {
++  let value = 0n;
++  const target = {t: TInt8, get: () => value, set: (v) => { value = v; }};
++  MoveData(target, {t: TString, get: () => " -2.5 "});
++  assert.equal(value, -3n);
++});
++
++test("generated Go and JS assignments format int8 and catch conversion errors", async () => {
++  const sourceDir = mkdtempSync(join(tmpdir(), "gogen-i8conv-source-"));
++  const goDir = mkdtempSync(join(here, "go", "cmd", "gogen-i8conv-"));
++  mkdirSync(join(here, ".out"), {recursive: true});
++  const jsDir = mkdtempSync(join(here, ".out", "gogen-i8conv-"));
++  try {
++    writeFileSync(join(sourceDir, "zcl_gogen_i8conv.clas.abap"), `
++CLASS zcl_gogen_i8conv DEFINITION PUBLIC FINAL CREATE PUBLIC.
++  PUBLIC SECTION.
++    CLASS-METHODS run IMPORTING iv_text TYPE string RETURNING VALUE(rv) TYPE string.
++ENDCLASS.
++CLASS zcl_gogen_i8conv IMPLEMENTATION.
++  METHOD run.
++    DATA lv TYPE int8.
++    TRY.
++        lv = iv_text.
++        rv = |{ lv }|.
++      CATCH cx_sy_conversion_overflow.
++        rv = 'OV'.
++      CATCH cx_sy_conversion_no_number.
++        rv = 'NN'.
++    ENDTRY.
++  ENDMETHOD.
++ENDCLASS.
++`);
++    const program = compileProgram({folders: [sourceDir, join(libraryPath(root, "open-abap-core"), "src")], objects: ["ZCL_GOGEN_I8CONV"]});
++    assert.deepEqual(program.partial, []);
++    assert.deepEqual(program.broken, []);
++    const go = emitGo(program);
++    assert.match(go, /abap\.ParseI8/);
++    writeFileSync(join(goDir, "zz_generated.go"), go);
++    const cases = values.map(([input, expected]) => `  {${JSON.stringify(input)}, ${JSON.stringify(expected)}},`).join("\n");
++    writeFileSync(join(goDir, "zz_generated_test.go"), `package main
++import ("testing"; "osg/gogen/abap")
++func TestInt8Conversion(t *testing.T) {
++  cases := []struct{ in, want string }{
++${cases}
++  }
++  s := &abap.Session{}
++  for _, tc := range cases {
++    if got := ZCL_GOGEN_I8CONV_RUN(s, tc.in); got != tc.want {
++      t.Errorf("input %q: got %s, want %s", tc.in, got, tc.want)
++    }
++  }
++}
++`);
++    const run = spawnSync("go", ["test", `./cmd/${basename(goDir)}`], {
++      cwd: join(here, "go"), encoding: "utf8", timeout: 120000,
++    });
++    assert.equal(run.error, undefined, run.stderr);
++    assert.equal(run.status, 0, run.stderr || run.stdout);
++
++    const js = emitJs(program, pathToFileURL(join(here, "js", "abap.mjs")).href);
++    assert.match(js, /abap\.ParseI8/);
++    writeFileSync(join(jsDir, "generated.mjs"), js);
++    const generated = await import(pathToFileURL(join(jsDir, "generated.mjs")).href);
++    for (const [input, expected] of values) {
++      assert.equal(generated.ZCL_GOGEN_I8CONV.RUN({sy: {}}, input), expected, input);
++    }
++  } finally {
++    rmSync(sourceDir, {recursive: true, force: true});
++    rmSync(goDir, {recursive: true, force: true});
++    rmSync(jsDir, {recursive: true, force: true});
++  }
++});
+diff --git a/tools/gogen/js/abap.mjs b/tools/gogen/js/abap.mjs
+index d4b8241..3c7cd74 100644
+--- a/tools/gogen/js/abap.mjs
++++ b/tools/gogen/js/abap.mjs
+@@ -162,6 +162,28 @@ export function ParseI(v) {
+   if (n > 2147483647 || n < -2147483648) throw new AbapError("CX_SY_CONVERSION_OVERFLOW", "c->i");
+   return n;
+ }
++
++// ParseI8 keeps the decimal text exact until the final rounding and range
++// check. BigInt avoids losing the low bits of either signed 64-bit endpoint.
++export function ParseI8(v) {
++  let t = v.replace(/^ +| +$/g, "");
++  if (t === "") return 0n;
++  let neg = false;
++  if (t[0] === "+" || t[0] === "-") {
++    neg = t[0] === "-";
++    t = t.slice(1);
++  }
++  if (!decimalDigits(t)) throw new AbapError("CX_SY_CONVERSION_NO_NUMBER", "c->int8");
++  const dot = t.indexOf(".");
++  const whole = (dot < 0 ? t : t.slice(0, dot)).replace(/^0+/, "");
++  const frac = dot < 0 ? "" : t.slice(dot + 1);
++  if (whole.length > 19) throw new AbapError("CX_SY_CONVERSION_OVERFLOW", "c->int8");
++  let n = whole === "" ? 0n : BigInt(whole);
++  if (frac !== "" && frac[0] >= "5") n++;
++  const limit = neg ? 9223372036854775808n : 9223372036854775807n;
++  if (n > limit) throw new AbapError("CX_SY_CONVERSION_OVERFLOW", "c->int8");
++  return neg ? -n : n;
++}
+ export const ToUpper = (v) => v.toUpperCase();
+ export const ToLower = (v) => v.toLowerCase();
+ // A string without surrogates has one UTF-16 unit per character, so its
+@@ -993,6 +1015,7 @@ export function MoveData(dst, src) {
+       break;
+     case "8":
+       if (sk === "8") return dst.set(v);
++      if (sk === "C" || sk === "g" || sk === "N") return dst.set(ParseI8(v));
+       break;
+     case "g":
+       if (sk === "g" || sk === "C") return dst.set(v);

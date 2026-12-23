@@ -1,0 +1,922 @@
+diff --git a/hir/abap/debug_test.go b/hir/abap/debug_test.go
+new file mode 100644
+index 0000000..83337e3
+--- /dev/null
++++ b/hir/abap/debug_test.go
+@@ -0,0 +1,10 @@
++package abap
++
++import "testing"
++
++func TestDebugFormatState(t *testing.T) {
++	src := "CLASS c DEFINITION PUBLIC.\nPUBLIC SECTION.\nDATA x TYPE i.\nENDCLASS.\n"
++	t.Logf("indent=%q", indent(src))
++	got, err := Format(src)
++	t.Logf("format=%q err=%v", got, err)
++}
+diff --git a/hir/abap/emit.go b/hir/abap/emit.go
+index 3c515a3..18e4618 100644
+--- a/hir/abap/emit.go
++++ b/hir/abap/emit.go
+@@ -91,7 +91,7 @@ func EmitNamed(p *hir.Program) (map[string]string, *hir.Names, error) {
+ 		e.traceCasts()
+ 	}
+ 	for file, src := range e.files {
+-		out, err := wrap(src)
++		out, err := Format(src)
+ 		if err != nil {
+ 			return nil, nil, fmt.Errorf("%s: %w", file, err)
+ 		}
+diff --git a/hir/abap/format.go b/hir/abap/format.go
+new file mode 100644
+index 0000000..9609802
+--- /dev/null
++++ b/hir/abap/format.go
+@@ -0,0 +1,783 @@
++package abap
++
++import (
++	"fmt"
++	"strings"
++)
++
++const abapLineLimit = 255
++
++// The formatter deliberately works on statements, not on indented prefixes.
++// Generated ABAP often packs several statements on one line, and the existing
++// wrapper can leave a statement split over several lines.
++type formatContext uint8
++
++const (
++	contextNone formatContext = iota
++	contextReport
++	contextClassDefinition
++	contextClassImplementation
++	contextInterface
++)
++
++type formatFrameKind uint8
++
++const (
++	frameClassDefinition formatFrameKind = iota
++	frameClassImplementation
++	frameInterface
++	frameMethod
++	frameForm
++	frameFunction
++	frameIf
++	frameWhile
++	frameDo
++	frameLoop
++	frameCase
++	frameTry
++	frameReportEvent
++)
++
++type formatFrame struct {
++	kind             formatFrameKind
++	openerIndent     int
++	bodyIndent       int
++	branchIndent     int
++	branchBodyIndent int
++	closeIndent      int
++	returnContext    formatContext
++	returnIndent     int
++}
++
++type pendingStatement struct {
++	kind   string
++	indent int
++}
++
++type quoteState struct {
++	delim   byte
++	escaped bool
++}
++
++type formatState struct {
++	stack   []formatFrame
++	context formatContext
++	indent  int
++	pending *pendingStatement
++	quote   quoteState
++}
++
++type lexPart struct {
++	text       string
++	terminated bool
++	continued  bool
++	code       bool
++}
++
++type lexLine struct {
++	raw          string
++	parts        []lexPart
++	activeEnd    bool
++	quoteAtStart byte
++	commentOnly  byte
++	blank        bool
++}
++
++// indent applies abaplint's fixed two-space style without wrapping lines.
++func indent(src string) string {
++	f := &formatState{context: contextNone}
++	lines := splitSourceLines(src)
++	var out strings.Builder
++	for i, raw := range lines {
++		lex := f.scanLine(raw)
++		line := f.formatLine(lex)
++		out.WriteString(line)
++		if i+1 < len(lines) {
++			out.WriteByte('\n')
++		}
++	}
++	// Keep the historical wrapper's final-newline convention. In particular,
++	// formatting an already formatted source does not add another newline.
++	if len(lines) > 0 {
++		out.WriteByte('\n')
++	}
++	return out.String()
++}
++
++// Format applies indentation and then wraps statements at whitespace outside
++// literals and comments. Every continuation retains the statement indentation.
++func Format(src string) (string, error) {
++	indented := indent(src)
++	return wrapFormatted(indented)
++}
++
++// splitSourceLines has the same final-newline behavior as the old wrap helper:
++// one final newline is removed before splitting, and one is added on output.
++func splitSourceLines(src string) []string {
++	src = strings.TrimSuffix(src, "\n")
++	if src == "" {
++		return []string{""}
++	}
++	return strings.Split(src, "\n")
++}
++
++func (f *formatState) scanLine(raw string) lexLine {
++	lex := lexLine{raw: raw, quoteAtStart: f.quote.delim}
++	trimmed := strings.TrimLeft(raw, " \t\r")
++	if trimmed == "" {
++		lex.blank = true
++		lex.activeEnd = f.pending != nil
++		return lex
++	}
++	if f.quote.delim == 0 && (trimmed[0] == '*' || trimmed[0] == '"') {
++		lex.commentOnly = trimmed[0]
++		lex.activeEnd = f.pending != nil
++		return lex
++	}
++
++	active := f.pending != nil
++	activeNow := active
++	partStart := 0
++	first := true
++	comment := false
++	for i := 0; i < len(raw); {
++		ch := raw[i]
++		if f.quote.delim != 0 {
++			activeNow = true
++			scanQuotedChar(raw, &i, &f.quote)
++			continue
++		}
++		if comment {
++			break
++		}
++		switch ch {
++		case '"':
++			comment = true
++			i++
++		case '\'', '`', '|':
++			activeNow = true
++			f.quote.delim = ch
++			f.quote.escaped = false
++			i++
++		case '.':
++			if statementPeriod(raw, i) {
++				part := lexPart{
++					text:       raw[partStart : i+1],
++					terminated: true,
++					continued:  first && partStart == 0 && active,
++					code:       activeNow,
++				}
++				lex.parts = append(lex.parts, part)
++				activeNow = false
++				partStart = i + 1
++				first = false
++				i++
++				continue
++			}
++			activeNow = true
++			i++
++		default:
++			if ch != ' ' && ch != '\t' && ch != '\r' {
++				activeNow = true
++			}
++			i++
++		}
++	}
++	if partStart < len(raw) {
++		lex.parts = append(lex.parts, lexPart{
++			text:      raw[partStart:],
++			continued: first && partStart == 0 && active,
++			code:      activeNow,
++		})
++	}
++	lex.activeEnd = activeNow
++	return lex
++}
++
++func scanQuotedChar(line string, i *int, q *quoteState) {
++	ch := line[*i]
++	if q.delim == '|' && q.escaped {
++		q.escaped = false
++		*i++
++		return
++	}
++	if q.delim == '|' && ch == '\\' {
++		q.escaped = true
++		*i++
++		return
++	}
++	if ch == q.delim {
++		if *i+1 < len(line) && line[*i+1] == q.delim {
++			*i += 2
++			return
++		}
++		q.delim = 0
++		q.escaped = false
++	}
++	*i++
++}
++
++// statementPeriod recognizes a statement terminator, rather than a decimal
++// point or punctuation within an expression. ABAP statement periods are
++// followed by whitespace, a comment, or the end of the line.
++func statementPeriod(line string, i int) bool {
++	if i+1 == len(line) {
++		return true
++	}
++	next := line[i+1]
++	return next == ' ' || next == '\t' || next == '\r' || next == '"'
++}
++
++func (f *formatState) formatLine(lex lexLine) string {
++	if lex.blank {
++		return ""
++	}
++	if lex.commentOnly == '*' {
++		// A full-line star comment always starts in column zero. Do not
++		// interpret any keywords or periods in its contents.
++		trimmed := strings.TrimLeft(lex.raw, " \t\r")
++		return trimmed
++	}
++	if lex.commentOnly == '"' {
++		if lex.quoteAtStart != 0 {
++			return lex.raw
++		}
++		if f.pending != nil {
++			return strings.Repeat(" ", f.pending.indent) + strings.TrimLeft(lex.raw, " \t\r")
++		}
++		return lex.raw
++	}
++	if lex.quoteAtStart != 0 {
++		// Adding indentation here would change a multiline literal's value.
++		return lex.raw
++	}
++	if len(lex.parts) == 0 || !lex.parts[0].code {
++		return lex.raw
++	}
++
++	first := lex.parts[0]
++	lineIndent := 0
++	if first.continued {
++		if f.pending == nil {
++			// A continued fragment without a pending statement is malformed;
++			// retaining its existing indentation is safer than inventing one.
++			return lex.raw
++		}
++		lineIndent = f.pending.indent
++		if first.terminated {
++			f.completePending()
++		}
++	} else if first.terminated {
++		lineIndent = f.apply(first.text)
++	} else {
++		lineIndent = f.prospectiveIndent(first.text)
++		f.pending = &pendingStatement{kind: classifyStatement(first.text), indent: lineIndent}
++	}
++
++	for i := 1; i < len(lex.parts); i++ {
++		part := lex.parts[i]
++		if part.terminated {
++			if part.continued {
++				f.completePending()
++			} else if part.code {
++				f.apply(part.text)
++			}
++		} else if part.code && !part.continued {
++			f.pending = &pendingStatement{kind: classifyStatement(part.text), indent: f.prospectiveIndent(part.text)}
++		}
++	}
++	if !lex.activeEnd {
++		f.pending = nil
++	}
++	return strings.Repeat(" ", lineIndent) + strings.TrimLeft(lex.raw, " \t\r")
++}
++
++func (f *formatState) completePending() {
++	if f.pending == nil {
++		return
++	}
++	pending := *f.pending
++	f.pending = nil
++	f.applyKind(pending.kind, pending.indent)
++}
++
++func (f *formatState) prospectiveIndent(text string) int {
++	kind := classifyStatement(text)
++	return f.kindIndent(kind)
++}
++
++func (f *formatState) apply(text string) int {
++	kind := classifyStatement(text)
++	return f.applyKind(kind, -1)
++}
++
++// applyKind applies one complete statement and returns its indentation. A
++// negative requested indent means that the statement's current context should
++// determine it; pending statements supply their original prospective indent.
++func (f *formatState) applyKind(kind string, requested int) int {
++	if requested < 0 {
++		requested = f.kindIndent(kind)
++	}
++
++	switch kind {
++	case "CLASS":
++		f.closeTopLevel()
++		f.push(frameClassDefinition, 0, 2, 2, 4, 0)
++		f.context = contextClassDefinition
++		f.indent = 2
++		return 0
++	case "INTERFACE":
++		f.closeTopLevel()
++		f.push(frameInterface, 0, 2, 2, 2, 0)
++		f.context = contextInterface
++		f.indent = 2
++		return 0
++	case "REPORT":
++		f.closeTopLevel()
++		f.context = contextReport
++		f.indent = 0
++		return 0
++	case "FORM":
++		f.closeTopLevel()
++		f.push(frameForm, 0, 2, 2, 2, 0)
++		f.indent = 2
++		return 0
++	case "FUNCTION":
++		f.closeTopLevel()
++		f.push(frameFunction, 0, 2, 2, 2, 0)
++		f.indent = 2
++		return 0
++	case "CLASS IMPLEMENTATION":
++		f.closeTopLevel()
++		f.push(frameClassImplementation, 0, 2, 2, 2, 0)
++		f.context = contextClassImplementation
++		f.indent = 2
++		return 0
++	case "ENDCLASS":
++		return f.close(frameClassDefinition, frameClassImplementation)
++	case "ENDINTERFACE":
++		return f.close(frameInterface)
++	case "ENDMETHOD":
++		return f.close(frameMethod)
++	case "ENDFORM":
++		return f.close(frameForm)
++	case "ENDFUNCTION":
++		return f.close(frameFunction)
++	case "PUBLIC SECTION", "PROTECTED SECTION", "PRIVATE SECTION":
++		if f.topIs(frameClassDefinition) {
++			f.indent = 4
++			return 2
++		}
++		return requested
++	case "IF":
++		f.push(frameIf, f.indent, f.indent+2, f.indent, f.indent+2, f.indent)
++		f.indent += 2
++		return requested
++	case "WHILE":
++		f.push(frameWhile, f.indent, f.indent+2, f.indent, f.indent+2, f.indent)
++		f.indent += 2
++		return requested
++	case "DO":
++		f.push(frameDo, f.indent, f.indent+2, f.indent, f.indent+2, f.indent)
++		f.indent += 2
++		return requested
++	case "LOOP":
++		f.push(frameLoop, f.indent, f.indent+2, f.indent, f.indent+2, f.indent)
++		f.indent += 2
++		return requested
++	case "CASE":
++		f.push(frameCase, f.indent, f.indent+2, f.indent+2, f.indent+4, f.indent)
++		f.indent += 2
++		return requested
++	case "TRY":
++		f.push(frameTry, f.indent, f.indent+4, f.indent+2, f.indent+4, f.indent)
++		f.indent += 4
++		return requested
++	case "METHOD":
++		f.push(frameMethod, f.indent, f.indent+2, f.indent, f.indent+2, f.indent)
++		f.indent += 2
++		return requested
++	case "ELSE", "ELSEIF":
++		if f.topIs(frameIf) {
++			frame := &f.stack[len(f.stack)-1]
++			f.indent = frame.branchBodyIndent
++			return frame.branchIndent
++		}
++		return requested
++	case "WHEN":
++		if f.topIs(frameCase) {
++			frame := &f.stack[len(f.stack)-1]
++			f.indent = frame.branchBodyIndent
++			return frame.branchIndent
++		}
++		return requested
++	case "CATCH", "CLEANUP":
++		if f.topIs(frameTry) {
++			frame := &f.stack[len(f.stack)-1]
++			f.indent = frame.branchBodyIndent
++			return frame.branchIndent
++		}
++		return requested
++	case "ENDIF":
++		return f.close(frameIf)
++	case "ENDWHILE":
++		return f.close(frameWhile)
++	case "ENDDO":
++		return f.close(frameDo)
++	case "ENDLOOP":
++		return f.close(frameLoop)
++	case "ENDCASE":
++		return f.close(frameCase)
++	case "ENDTRY":
++		return f.close(frameTry)
++	default:
++		if isReportEvent(kind) && f.context == contextReport {
++			f.closeTopLevel()
++			f.push(frameReportEvent, 0, 2, 2, 2, 0)
++			f.context = contextReport
++			f.indent = 2
++			return 0
++		}
++		return requested
++	}
++}
++
++func (f *formatState) kindIndent(kind string) int {
++	switch kind {
++	case "CLASS", "INTERFACE", "REPORT", "FORM", "FUNCTION", "CLASS IMPLEMENTATION":
++		return 0
++	case "ENDCLASS", "ENDINTERFACE", "ENDMETHOD", "ENDFORM", "ENDFUNCTION":
++		for i := len(f.stack) - 1; i >= 0; i-- {
++			if frameMatches(f.stack[i].kind, kind) {
++				return f.stack[i].closeIndent
++			}
++		}
++		return max(0, f.indent-2)
++	case "PUBLIC SECTION", "PROTECTED SECTION", "PRIVATE SECTION":
++		if f.topIs(frameClassDefinition) {
++			return 2
++		}
++	case "ELSE", "ELSEIF":
++		if f.topIs(frameIf) {
++			return f.stack[len(f.stack)-1].branchIndent
++		}
++	case "WHEN":
++		if f.topIs(frameCase) {
++			return f.stack[len(f.stack)-1].branchIndent
++		}
++	case "CATCH", "CLEANUP":
++		if f.topIs(frameTry) {
++			return f.stack[len(f.stack)-1].branchIndent
++		}
++	case "ENDIF":
++		return f.closeIndentFor(frameIf)
++	case "ENDWHILE":
++		return f.closeIndentFor(frameWhile)
++	case "ENDDO":
++		return f.closeIndentFor(frameDo)
++	case "ENDLOOP":
++		return f.closeIndentFor(frameLoop)
++	case "ENDCASE":
++		return f.closeIndentFor(frameCase)
++	case "ENDTRY":
++		return f.closeIndentFor(frameTry)
++	default:
++		if isReportEvent(kind) && f.context == contextReport {
++			return 0
++		}
++	}
++	return f.indent
++}
++
++func (f *formatState) closeIndentFor(kind formatFrameKind) int {
++	for i := len(f.stack) - 1; i >= 0; i-- {
++		if f.stack[i].kind == kind {
++			return f.stack[i].closeIndent
++		}
++	}
++	return max(0, f.indent-2)
++}
++
++func (f *formatState) topIs(kind formatFrameKind) bool {
++	return len(f.stack) > 0 && f.stack[len(f.stack)-1].kind == kind
++}
++
++func (f *formatState) push(kind formatFrameKind, opener, body, branch, branchBody, close int) {
++	f.stack = append(f.stack, formatFrame{
++		kind: kind, openerIndent: opener, bodyIndent: body,
++		branchIndent: branch, branchBodyIndent: branchBody, closeIndent: close,
++		returnContext: f.context, returnIndent: opener,
++	})
++}
++
++func (f *formatState) close(kinds ...formatFrameKind) int {
++	if len(f.stack) == 0 {
++		return max(0, f.indent-2)
++	}
++	frame := f.stack[len(f.stack)-1]
++	for _, kind := range kinds {
++		if frame.kind == kind {
++			f.stack = f.stack[:len(f.stack)-1]
++			f.context = frame.returnContext
++			f.indent = frame.returnIndent
++			return frame.closeIndent
++		}
++	}
++	return max(0, f.indent-2)
++}
++
++// closeTopLevel closes an enclosing report event or class when a new
++// top-level declaration begins. Valid generated source has already closed
++// nested control frames; this fallback also keeps malformed input bounded.
++func (f *formatState) closeTopLevel() {
++	for len(f.stack) > 0 {
++		kind := f.stack[len(f.stack)-1].kind
++		if kind == frameReportEvent || kind == frameClassDefinition || kind == frameClassImplementation || kind == frameInterface || kind == frameForm || kind == frameFunction {
++			f.close(kind)
++			continue
++		}
++		// Do not silently discard an unclosed method/control block. A new
++		// top-level declaration still starts at column zero.
++		break
++	}
++}
++
++func frameMatches(kind formatFrameKind, statement string) bool {
++	switch statement {
++	case "ENDCLASS":
++		return kind == frameClassDefinition || kind == frameClassImplementation
++	case "ENDINTERFACE":
++		return kind == frameInterface
++	case "ENDMETHOD":
++		return kind == frameMethod
++	case "ENDFORM":
++		return kind == frameForm
++	case "ENDFUNCTION":
++		return kind == frameFunction
++	}
++	return false
++}
++
++func classifyStatement(text string) string {
++	fields := strings.Fields(strings.TrimLeft(text, " \t\r"))
++	if len(fields) == 0 {
++		return ""
++	}
++	first := strings.TrimSuffix(fields[0], ".")
++	if first == "CLASS" {
++		for _, field := range fields[1:] {
++			if strings.TrimSuffix(field, ".") == "IMPLEMENTATION" {
++				return "CLASS IMPLEMENTATION"
++			}
++		}
++	}
++	if (first == "PUBLIC" || first == "PROTECTED" || first == "PRIVATE") && len(fields) > 1 && strings.TrimSuffix(fields[1], ".") == "SECTION" {
++		return first + " SECTION"
++	}
++	if first == "AT" && len(fields) > 1 {
++		second := strings.TrimSuffix(fields[1], ".")
++		if isReportEvent("AT " + second) {
++			return "AT " + second
++		}
++	}
++	return first
++}
++
++func isReportEvent(kind string) bool {
++	switch kind {
++	case "START-OF-SELECTION", "INITIALIZATION", "END-OF-SELECTION",
++		"TOP-OF-PAGE", "AT SELECTION-SCREEN", "AT LINE-SELECTION",
++		"AT USER-COMMAND", "AT OUTPUT", "AT ENTRY", "AT EXIT",
++		"AT DELETE", "AT INSERT", "AT UPDATE", "AT KEY":
++		return true
++	}
++	return false
++}
++
++// wrapFormatted wraps already indented source without changing any literal or
++// comment bytes. It is separate from indent so indent remains idempotent even
++// for input that has not yet been wrapped.
++func wrapFormatted(src string) (string, error) {
++	lines := splitSourceLines(src)
++	var out strings.Builder
++	var quote quoteState
++	for i, raw := range lines {
++		wrapped, nextQuote, err := wrapLine(raw, &quote)
++		if err != nil {
++			return "", err
++		}
++		quote = nextQuote
++		for j, line := range wrapped {
++			out.WriteString(line)
++			if j+1 < len(wrapped) || i+1 < len(lines) {
++				out.WriteByte('\n')
++			}
++		}
++	}
++	out.WriteByte('\n')
++	return out.String(), nil
++}
++
++func wrapLine(raw string, quote *quoteState) ([]string, quoteState, error) {
++	if raw == "" {
++		return []string{""}, *quote, nil
++	}
++	trimmed := strings.TrimLeft(raw, " \t\r")
++	if quote.delim == 0 && trimmed != "" && (trimmed[0] == '*' || trimmed[0] == '"') {
++		if len(raw) > abapLineLimit {
++			return nil, *quote, fmt.Errorf("unbreakable comment line (%d bytes)", len(raw))
++		}
++		return []string{raw}, *quote, nil
++	}
++	if quote.delim != 0 {
++		// A newline inside a literal is part of its value. Never insert a
++		// continuation prefix or split the literal; an overlong literal is
++		// reported instead of silently changing it.
++		if len(raw) > abapLineLimit {
++			return nil, *quote, fmt.Errorf("unbreakable literal line (%d bytes)", len(raw))
++		}
++		next, err := scanWrappedQuote(raw, quote)
++		return []string{raw}, next, err
++	}
++
++	code, comment := splitComment(raw, quote)
++	if len(raw) <= abapLineLimit {
++		next, err := scanWrappedQuote(raw, quote)
++		return []string{raw}, next, err
++	}
++	if comment != "" {
++		if len(comment)+leadingSpace(raw) > abapLineLimit {
++			return nil, *quote, fmt.Errorf("unbreakable comment line (%d bytes)", len(comment)+leadingSpace(raw))
++		}
++		codeLines, next, err := wrapCode(code, quote)
++		if err != nil {
++			return nil, next, err
++		}
++		// The comment remains a comment, with exactly the bytes from its
++		// double quote onwards. Moving it to a continuation line is safe.
++		prefix := raw[:leadingSpace(raw)]
++		codeLines = append(codeLines, prefix+comment)
++		return codeLines, next, nil
++	}
++	lines, next, err := wrapCode(raw, quote)
++	return lines, next, err
++}
++
++func leadingSpace(s string) int {
++	i := 0
++	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r') {
++		i++
++	}
++	return i
++}
++
++// splitComment returns the code and the comment beginning at its double quote.
++// The quote scanner is stateful so a double quote in a literal is not a comment.
++func splitComment(raw string, quote *quoteState) (string, string) {
++	q := *quote
++	for i := 0; i < len(raw); {
++		ch := raw[i]
++		if q.delim != 0 {
++			scanQuotedChar(raw, &i, &q)
++			continue
++		}
++		if ch == '"' {
++			return raw[:i], raw[i:]
++		}
++		if ch == '\'' || ch == '`' || ch == '|' {
++			q.delim = ch
++			q.escaped = false
++			i++
++			continue
++		}
++		i++
++	}
++	return raw, ""
++}
++
++func scanWrappedQuote(raw string, quote *quoteState) (quoteState, error) {
++	q := *quote
++	for i := 0; i < len(raw); {
++		if q.delim != 0 {
++			scanQuotedChar(raw, &i, &q)
++			continue
++		}
++		if raw[i] == '"' {
++			break
++		}
++		if raw[i] == '\'' || raw[i] == '`' || raw[i] == '|' {
++			q.delim = raw[i]
++			q.escaped = false
++		}
++		i++
++	}
++	return q, nil
++}
++
++func wrapCode(raw string, quote *quoteState) ([]string, quoteState, error) {
++	if len(raw) <= abapLineLimit {
++		next, err := scanWrappedQuote(raw, quote)
++		return []string{raw}, next, err
++	}
++	prefixLen := leadingSpace(raw)
++	prefix := raw[:prefixLen]
++	content := raw[prefixLen:]
++	breaks := breakCandidates(content, quote)
++	var lines []string
++	start := 0
++	for len(prefix)+len(content)-start > abapLineLimit {
++		best := -1
++		for _, candidate := range breaks {
++			if candidate <= start {
++				continue
++			}
++			if len(prefix)+candidate-start > abapLineLimit {
++				break
++			}
++			best = candidate
++		}
++		if best < 0 {
++			return nil, *quote, fmt.Errorf("unbreakable source line (%d bytes)", len(raw))
++		}
++		segment := strings.TrimRight(content[start:best], " \t\r")
++		lines = append(lines, prefix+segment)
++		start = best
++		for start < len(content) && (content[start] == ' ' || content[start] == '\t' || content[start] == '\r') {
++			start++
++		}
++	}
++	if len(prefix)+len(content)-start > abapLineLimit {
++		return nil, *quote, fmt.Errorf("unbreakable source line (%d bytes)", len(raw))
++	}
++	lines = append(lines, prefix+content[start:])
++	next, err := scanWrappedQuote(raw, quote)
++	return lines, next, err
++}
++
++// breakCandidates finds whitespace that is outside literals and before any
++// comment. The positions refer to content without its leading indentation.
++func breakCandidates(content string, quote *quoteState) []int {
++	q := *quote
++	var breaks []int
++	for i := 0; i < len(content); {
++		ch := content[i]
++		if q.delim != 0 {
++			scanQuotedChar(content, &i, &q)
++			continue
++		}
++		if ch == '"' {
++			break
++		}
++		if ch == '\'' || ch == '`' || ch == '|' {
++			q.delim = ch
++			q.escaped = false
++			i++
++			continue
++		}
++		if ch == ' ' || ch == '\t' || ch == '\r' {
++			breaks = append(breaks, i)
++		}
++		i++
++	}
++	return breaks
++}
+diff --git a/hir/abap/format_test.go b/hir/abap/format_test.go
+new file mode 100644
+index 0000000..0db14ab
+--- /dev/null
++++ b/hir/abap/format_test.go
+@@ -0,0 +1,98 @@
++package abap
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestFormatSmoke(t *testing.T) {
++	cases := []struct {
++		name string
++		src  string
++		want string
++	}{
++		{"class", "CLASS c DEFINITION PUBLIC.\nPUBLIC SECTION.\nDATA x TYPE i.\nENDCLASS.\n", "CLASS c DEFINITION PUBLIC.\n  PUBLIC SECTION.\n    DATA x TYPE i.\nENDCLASS.\n"},
++		{"method", "CLASS c IMPLEMENTATION.\nMETHOD m.\nIF x.\ny = 1.\nELSE.\ny = 2.\nENDIF.\nENDMETHOD.\nENDCLASS.\n", "CLASS c IMPLEMENTATION.\n  METHOD m.\n    IF x.\n      y = 1.\n    ELSE.\n      y = 2.\n    ENDIF.\n  ENDMETHOD.\nENDCLASS.\n"},
++		{"case", "CASE x.\nWHEN a.\ny = 1.\nWHEN OTHERS.\ny = 2.\nENDCASE.\n", "CASE x.\n  WHEN a.\n    y = 1.\n  WHEN OTHERS.\n    y = 2.\nENDCASE.\n"},
++		{"try", "TRY.\nx = 1.\nCATCH cx_root.\ny = 2.\nCLEANUP.\nz = 3.\nENDTRY.\n", "TRY.\n    x = 1.\n  CATCH cx_root.\n    y = 2.\n  CLEANUP.\n    z = 3.\nENDTRY.\n"},
++		{"report", "REPORT r.\nSTART-OF-SELECTION.\nIF x.\ny = 1.\nENDIF.\nGET RUN TIME FIELD z.\nFORM f.\nx = 1.\nENDFORM.\nFORM g.\nx = 2.\nENDFORM.\n", "REPORT r.\nSTART-OF-SELECTION.\n  IF x.\n    y = 1.\n  ENDIF.\n  GET RUN TIME FIELD z.\nFORM f.\n  x = 1.\nENDFORM.\nFORM g.\n  x = 2.\nENDFORM.\n"},
++		{"packed", "IF x. y = 1. ENDIF.\nz = 2.\n", "IF x. y = 1. ENDIF.\nz = 2.\n"},
++		{"literal", "x = 'IF y. ENDIF.'.\n* IF z. ENDIF.\n", "x = 'IF y. ENDIF.'.\n* IF z. ENDIF.\n"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := Format(tc.src)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got != tc.want {
++				t.Fatalf("got:\n%s\nwant:\n%s", got, tc.want)
++			}
++			again, err := Format(got)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if again != got {
++				t.Fatalf("not idempotent:\nfirst:\n%s\nsecond:\n%s", got, again)
++			}
++		})
++	}
++}
++
++func TestFormatContinuationsAndSections(t *testing.T) {
++	cases := []struct{ name, src, want string }{
++		{
++			"sections",
++			"CLASS c DEFINITION PUBLIC.\nPUBLIC SECTION.\nDATA a TYPE i.\nPROTECTED SECTION.\nDATA b TYPE i.\nPRIVATE SECTION.\nDATA c TYPE i.\nENDCLASS.\n",
++			"CLASS c DEFINITION PUBLIC.\n  PUBLIC SECTION.\n    DATA a TYPE i.\n  PROTECTED SECTION.\n    DATA b TYPE i.\n  PRIVATE SECTION.\n    DATA c TYPE i.\nENDCLASS.\n",
++		},
++		{
++			"interface",
++			"INTERFACE i PUBLIC.\nMETHODS m RETURNING VALUE(result) TYPE i.\nENDINTERFACE.\n",
++			"INTERFACE i PUBLIC.\n  METHODS m RETURNING VALUE(result) TYPE i.\nENDINTERFACE.\n",
++		},
++		{
++			"continuation",
++			"CLASS c IMPLEMENTATION.\nMETHOD m.\nIF x\n  = 1.\ny = 2.\nENDIF.\nENDMETHOD.\nENDCLASS.\n",
++			"CLASS c IMPLEMENTATION.\n  METHOD m.\n    IF x\n    = 1.\n      y = 2.\n    ENDIF.\n  ENDMETHOD.\nENDCLASS.\n",
++		},
++		{
++			"packed branches",
++			"IF a. x = 1. ELSE. x = 2. ENDIF.\ny = 3.\nCASE a. WHEN x. y = 1. WHEN OTHERS. y = 2. ENDCASE.\nz = 4.\n",
++			"IF a. x = 1. ELSE. x = 2. ENDIF.\ny = 3.\nCASE a. WHEN x. y = 1. WHEN OTHERS. y = 2. ENDCASE.\nz = 4.\n",
++		},
++		{
++			"escaped literals",
++			"x = 'it''s IF y. ENDIF.'.\ny = `a``b CASE z. ENDCASE`.\nz = |a\\|b IF q. ENDIF|.\n* IF ignored. ENDIF.\n",
++			"x = 'it''s IF y. ENDIF.'.\ny = `a``b CASE z. ENDCASE`.\nz = |a\\|b IF q. ENDIF|.\n* IF ignored. ENDIF.\n",
++		},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := Format(tc.src)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got != tc.want {
++				t.Fatalf("got:\n%s\nwant:\n%s", got, tc.want)
++			}
++			again, err := Format(got)
++			if err != nil || again != got {
++				t.Fatalf("not idempotent: err=%v\nfirst:\n%s\nsecond:\n%s", err, got, again)
++			}
++		})
++	}
++}
++
++func TestFormatLongLine(t *testing.T) {
++	src := "METHODS " + strings.Repeat("p TYPE i ", 40) + ".\n"
++	got, err := Format(src)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, line := range strings.Split(got, "\n") {
++		if len(line) > 255 {
++			t.Fatalf("long line %d: %s", len(line), line)
++		}
++	}
++}

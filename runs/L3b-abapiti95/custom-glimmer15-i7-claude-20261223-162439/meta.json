@@ -1,0 +1,16 @@
+{
+  "harness": "claude",
+  "provider": "custom",
+  "model": "muse-glimmer-1.5-int4",
+  "effort": "high",
+  "round": "4",
+  "harness_version": "2.1.288 (Claude Code)",
+  "started_at": "2026-12-23T16:24:40+00:00",
+  "net_policy": "open",
+  "no_subagents": "1",
+  "finished_at": "2026-12-23T16:50:35+00:00",
+  "exit_code": "0",
+  "protocol": "time-scaled-v1",
+  "time_scale": "5",
+  "time_limit_s": 18000
+}

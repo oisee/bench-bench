@@ -11,6 +11,21 @@ brief, works alone in a sandbox under a time limit, and is graded by the PR's ow
 
 ## News
 
+- **2026-12-23: two more local models on the home PC (PR-6).** i7 with 2× 16 GB GPUs, limits ×5, Claude Code 2.1.288 at
+  effort high, 262K context, one run per task. **Mistral 5 Nano** (NemoChonk-Nano-95B-A7B, Strata engine, Compact pack,
+  subagents on) solved L1a, L1b, L2a and L3a and failed L3b. Its L2b run was stopped at the run driver's 150-minute time box and
+  graded as failed.
+  With the larger Ultra pack on the three hardest tasks, it solved L2b, failed L3a at its time box, and its L3b was cut
+  short at 33 minutes. **Muse Glimmer 1.5 30B** (INT4 Q4_K + DFlash-2 drafter, llama.cpp, subagents off) solved
+  L1a, L1b, L2a and L3a in 4.5–33 minutes each and failed L2b and L3b.
+  Details: [December: Mistral 5 Nano and Muse Glimmer 1.5](#december-mistral-5-nano-and-muse-glimmer-15-on-the-home-pc).
+- **2026-12-23: native ABAP SMOKE-4 with local models** (the 4 ember-tier tasks, one run per task, Claude Code, egress allowlist,
+  limits ×5). Muse Glimmer 1.5 solved 4/4 on i7 and 4/4 on a second home PC with an AMD Instinct MI50 32 GB (llama.cpp, subagents off).
+  Qwen4-35B-A3B UD-Q4_K_XL (Strata, i7) solved 4/4. Mistral 5 Nano Compact (Strata) solved 4/4 on the MI50 and 3/4 on i7;
+  on i7, abapgit-l0-block-015 was stopped by the operator after 60 identical tool calls in a row and graded as failed.
+  Its 2-bit UD-IQ2_XXS GGUF (llama.cpp, MI50) solved 3/4. Qwen3.6-35B-A3B Q4_K_M (llama.cpp, i7, effort xhigh) solved 3/4.
+  Effort was high unless noted; subagents were on unless noted. With one run per task, these are not pass rates.
+  Not yet in the report page.
 - **2026-10-26: one command.** `docker/Dockerfile` + `bin/abap-bench` run the native ABAP tasks against your own endpoint:
   `--agent claude|codex|pi --model <m> --api-base <url> --api-key-env <VAR> --tier ember|smoke|medium|full [--no-internet] [--port 8080]`.
   The image pins Claude Code, Codex and Pi. `--port` serves a live progress page (`bin/live-page.py`: per task status, time,
@@ -94,6 +109,11 @@ ChatGPT logins still enter it. See [API keys and network isolation](#api-keys-an
   Flint, Nemotron 3.5 Lightning, Muse Glimmer 30B) each solved L1a in 11–13 minutes. On L2a the fix was in place
   after about 11 minutes in all three runs where we measured it; the rest of each session (12–38 min) went into
   the agent's own tests and checks.
+- **Two newer models on the same home PC (December 22–23), one run per task:** Mistral 5 Nano (NemoChonk-Nano-95B-A7B, Strata)
+  solved L1a, L1b, L2a and L3a with subagents on (L3b failed, L2b stopped at the driver's time box); Muse Glimmer 1.5
+  30B (llama.cpp) solved the same four with subagents off and failed L2b and L3b.
+  On a server with one slot, Claude Code's background subagents made the main thread and the subagent evict each other's
+  prompt cache; in Mistral's failed L2b run, 62% of the wall time went into re-reading prompts.
 - **A two-critic build loop did not help** in a 3-run pilot. It did not solve more tasks, and runs took 2–10× longer.
 
 ## Results (baseline, round 1, plus local models from round 4)
@@ -133,6 +153,10 @@ ChatGPT logins still enter it. See [API keys and network isolation](#api-keys-an
 | Muse Glimmer 30B Q4_K_XL + DFlash | Claude Code | 1/1 | 0 | **L1a** | 11 min | 2.0M | 18k | $0 local |
 | Nemotron 3.5 Lightning 30B-A3B UD-Q4_K_XL | Claude Code | 1/1 | 0 | **L1a** | 12 min | 5.6M | 52k | $0 local |
 | Ornith-1.5-35B-A3B Q4_K_M | Claude Code | 1/1 | 0 | **L1a** | 13 min | 1.7M | 46k | $0 local |
+| *Local, December 22–23, home PC (i7, 2× 16 GB GPUs), limits ×5, effort high, 262K context, one run per task:* | | | | | | | | |
+| Mistral 5 Nano (NemoChonk-Nano-95B-A7B) Compact pack, Strata, subagents on | Claude Code | 4/5 | 0 | **L1a** **L1b** **L2a** **L3a** ~~L3b~~ (L2b stopped at the driver's time box at 150 min³) | 374 min | 85.9M | 366k | $0 local |
+| Mistral 5 Nano Ultra pack, Strata, subagents on | Claude Code | 1/1 | 0 | **L2b** (L3a stopped at the driver's time box at 180 min³; L3b cut short at 33 min⁴) | 359 min | 17.6M | 137k | $0 local |
+| Muse Glimmer 1.5 30B INT4 Q4_K + DFlash-2, llama.cpp, subagents off | Claude Code | 4/6 | 0 | **L1a** **L1b** **L2a** ~~L2b~~ **L3a** ~~L3b~~ | 114 min | 52.7M | 211k | $0 local |
 
 *Solved* means all hidden acceptance tests (fail→pass) and regression tests (pass→pass) pass. A run stopped at
 the time limit is graded on whatever its working tree held at that moment; *at limit* counts those.
@@ -145,6 +169,12 @@ NVFP4, IQ4_XS and DSLab K224 are different compressed builds of the same model (
 The October 24–25 rows are described in [Smaller builds and small models](#smaller-builds-and-small-models-on-the-home-pc).
 For a row with a repeated task, its first run counts. ¹ In-sample: K192p-implant16's experts were selected on an L1b
 session. ² Stopped by the operator at 105 min after the agent had finished; graded on the tree at that moment.
+The December 22–23 rows are described in [December: Mistral 5 Nano and Muse Glimmer 1.5](#december-mistral-5-nano-and-muse-glimmer-15-on-the-home-pc).
+³ Stopped by the run driver's own time box, which was shorter than the bench limit (150 min for L2b and 180 min for L3a,
+against 225 and 300 min), and graded on the tree at that moment: both failed the hidden test. Like other operator stops
+they are shown, not counted in *Solved*, but their time and tokens are in the totals; `stop = OPERATOR` in
+`data/runs.csv`, with an `operator_note` in the run's `result.json`. ⁴ The session's 6-hour budget cut this run's box
+to 33 min; it failed the hidden test and is shown the same way.
 
 **How the runs were actually paid.** Almost everything ran on flat-rate coding subscriptions, where a run costs
 nothing extra until the plan's rolling limit is reached:
@@ -277,6 +307,46 @@ VRAM. Per-run numbers are in the [main table](#results-baseline-round-1-plus-loc
   not in the table: its tool calls came out as plain text the server did not parse. That is a template problem, a
   rerun is pending, and the run says nothing about the model.
 - **At temperature 0** the K224 build failed L2a and L2b, which it solved with default sampling (0.6).
+
+### December: Mistral 5 Nano and Muse Glimmer 1.5 on the home PC
+
+December 22–23, on the same i7 PC (2× RTX 4060 Ti 16 GB). Each task ran once. Some settings differ from October:
+Claude Code 2.1.288 at effort **high** instead of xhigh, a 262,144-token server context (`CUSTOM_CONTEXT_WINDOW=249036`),
+and a time box per task in the run driver: 90, 120, 150, 150, 180 and 180 min for L1a … L3b. From L2a on, the box is
+shorter than the bench limit (225 / 300 min at ×5). PR-6 ran with network policy `open`, as in October. The two models
+also differ in whether **subagents** were on, so the rows are not a like-for-like comparison.
+
+| Build | What it is |
+|---|---|
+| Mistral 5 Nano Compact | NemoChonk-Nano-95B-A7B, MoE, 7B active per token, as the Strata engine's `Compact` pack with DMTP5 draft heads (`--spec 1`). Both GPUs: 73% of the experts in VRAM, the rest in pinned RAM. One slot. Model-card sampling (T 1.0, top_p 1.0, min_p 0.005). Subagents **on** (the harness default) |
+| Mistral 5 Nano Ultra | the same model as Strata's larger `Ultra` pack (50.7 GB), same server flags; 52% of the experts in VRAM. Run only on L2b, L3a and L3b. The server kept the model id `nemochonk-compact` so the harness stayed unchanged; the published records say `nemochonk-ultra` |
+| Muse Glimmer 1.5 30B | dense 30B, [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) INT4 Q4_K with its DFlash-2 drafter (`--spec-type draft-dflash --spec-draft-n-max 15`), llama.cpp CUDA (9b63a3c5), both GPUs, f16 KV cache, one slot, stock chat template, model-card sampling (T 1.0, top_p 0.95, top_k 64). Subagents **off**: the run's sandbox disallowed Claude Code's `Agent` and `Workflow` tools |
+
+- **Mistral 5 Nano Compact** solved L1a (4.7 min), L1b (15 min), L2a (15 min) and L3a (106 min). L3b failed: the
+  agent ended by itself at 84 min with a patch the hidden test rejects. L2b was stopped at its 150-min time box with a
+  922-line patch that still failed the hidden test.
+- **Subagents on a one-slot server.** Claude Code started background subagents in L2b, L3a and L3b (the `Agent` tool,
+  1–2 per run). Their requests run in parallel with the main thread's, and the server has one slot and one prompt
+  cache, so each thread evicted the other's cached prefix. In the Compact L2b run only 18% of prompt tokens came from
+  the cache (server-side count; `cached_input_tokens / input_tokens` in runs.csv gives 22%), against 92–98% in the other tasks; re-reading prompts took 93 of its 150 min. In the Ultra L3a run, 50 of
+  95 requests failed on the client side: they waited past Claude Code's 600-second request timeout, and every retry
+  queued again.
+- **Ultra vs Compact.** Ultra solved L2b, where Compact was stopped at its time box; Compact solved L3a, where Ultra was. In both
+  stopped runs the run was hit by the cache thrash above. With one run per task per pack, and outcomes that follow the
+  subagent timing at least as much as the pack, these runs say nothing about which pack is better. Ultra's L3b box
+  was cut to 33 min by the session's 6-hour budget, so it is not a full attempt.
+- **Muse Glimmer 1.5** solved L1a (4.5 min), L1b (12 min), L2a (9 min) and L3a (33 min), and failed L2b (29 min) and L3b (26 min, a 901-line patch); in both the agent ended by itself. It made no `Agent` calls. In L2b it called Claude Code's WebSearch tool twice
+  (allowed by the `open` policy); `leak_suspect` is false in every run.
+- **Speed.** Per task, as generated tokens over decode time (not medians): Muse Glimmer 1.5 with the DFlash-2
+  drafter 38–61 tokens/s; Mistral 5 Nano 39–44 tokens/s decode and about 1,300–1,550 tokens/s prefill with the Compact
+  pack, about 36–37 and 700 with Ultra. [data/decode-speed.csv](data/decode-speed.csv) has Glimmer's median over single
+  generations of 32+ tokens from the llama.cpp timing lines, 66 tokens/s (DFlash makes short generations fast, so it is
+  higher); Strata's log is not in that format.
+- **Loops and format.** The driver stops a run at 40 identical consecutive tool calls; it never fired. The longest
+  such run was 2 in Mistral's Compact runs and 1 in Glimmer's. Both had no invalid tool-call JSON. The Ultra runs were
+  not counted this way.
+- **Load.** The PC also ran other people's jobs during these runs: median loadavg 3–20 per Mistral task (max 63),
+  15.6 during the Glimmer runs (max 25.5). Times are wall clock.
 
 ## The tasks
 

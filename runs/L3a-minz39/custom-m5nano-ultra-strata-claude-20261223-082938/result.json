@@ -1,0 +1,36 @@
+{
+  "status": "FAILED",
+  "f2p": [
+    {
+      "cmd": "(cd minzc && go test -count=1 ./pkg/nanz -run TestLogicalShortCircuit)",
+      "rc": 1
+    }
+  ],
+  "p2p": [
+    {
+      "cmd": "(cd minzc && go test -count=1 ./pkg/nanz -run \"^(TestParse|TestParseRoundtrip|TestOperatorOverloading)$\")",
+      "rc": 0
+    },
+    {
+      "cmd": "(cd minzc && go test -count=1 ./pkg/hir)",
+      "rc": 0
+    }
+  ],
+  "patch_lines": 27,
+  "task": "L3a-minz39",
+  "level": "L3",
+  "executor": "custom-m5nano-ultra-strata-claude",
+  "harness": "claude",
+  "provider": "custom",
+  "model": "nemochonk-ultra",
+  "effort": "high",
+  "agent_exit": 143,
+  "duration_s": 10807,
+  "stop": "OPERATOR",
+  "leak_suspect": false,
+  "harness_version": "2.1.288 (Claude Code)",
+  "net_policy": "open",
+  "protocol": "time-scaled-v1",
+  "internal_review_rounds": 0,
+  "operator_note": "stopped by the run driver's time box at 10,800 s (180 min), below the bench limit of 18,000 s; graded on the tree at that moment"
+}

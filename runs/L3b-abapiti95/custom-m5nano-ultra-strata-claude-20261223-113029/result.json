@@ -1,0 +1,33 @@
+{
+  "status": "FAILED",
+  "f2p": [
+    {
+      "cmd": "go test -count=1 ./tsfront -run TestAnonymousObjectLiterals",
+      "rc": 1
+    }
+  ],
+  "p2p": [
+    {
+      "cmd": "go test -count=1 ./tsfront -skip \"^TestAnonymousObjectLiterals(_BenchHeldOut95)?$\"",
+      "rc": 0
+    }
+  ],
+  "patch_lines": 33,
+  "grade_fix": "l3b-hidden-test-name-v1",
+  "task": "L3b-abapiti95",
+  "level": "L3",
+  "executor": "custom-m5nano-ultra-strata-claude",
+  "harness": "claude",
+  "provider": "custom",
+  "model": "nemochonk-ultra",
+  "effort": "high",
+  "agent_exit": 143,
+  "duration_s": 1978,
+  "stop": "OPERATOR",
+  "leak_suspect": false,
+  "harness_version": "2.1.288 (Claude Code)",
+  "net_policy": "open",
+  "protocol": "time-scaled-v1",
+  "internal_review_rounds": 0,
+  "operator_note": "cut short: the driver's time box was reduced to 1,962 s by the session's 6-hour limit (bench limit 18,000 s); graded on the tree at that moment; not a full attempt"
+}

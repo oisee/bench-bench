@@ -1,0 +1,707 @@
+diff --git a/minzc/pkg/hir/hir.go b/minzc/pkg/hir/hir.go
+index 4f79c53..01d8e35 100644
+--- a/minzc/pkg/hir/hir.go
++++ b/minzc/pkg/hir/hir.go
+@@ -365,7 +365,7 @@ func (*VarRefExpr) hirExpr()          {}
+ func (e *VarRefExpr) ExprTy() mir2.Ty { return e.Ty }
+ 
+ // BinExpr is a binary operation.
+-// Op is one of: + - * / % & | ^ << >> == != < <= > >=
++// Op is one of: + - * / % & | ^ << >> == != < <= > >= && ||
+ type BinExpr struct {
+ 	Op   string
+ 	L, R Expr
+diff --git a/minzc/pkg/hir/lower.go b/minzc/pkg/hir/lower.go
+index 6f9ca55..0301aae 100644
+--- a/minzc/pkg/hir/lower.go
++++ b/minzc/pkg/hir/lower.go
+@@ -1201,16 +1201,16 @@ func (l *lowerer) lowerIf(st *IfStmt) bool {
+ 		falseEdgeArgs = l.collectArgs(mutated)
+ 	}
+ 
+-	// Emit the branch.
+-	condReg := l.lowerCond(st.Cond)
++	// Emit the branch.  Logical conditions are lowered directly into these
++	// edges so their RHS is evaluated only on the required path.
+ 	if hasElse {
+-		l.bld.BrIf(condReg, thenLabel, nil, elseLabel, nil)
++		l.lowerConditionBranch(st.Cond, thenLabel, elseLabel, nil, nil)
+ 	} else {
+ 		// No else: false edge goes to join with the current (pre-then) values
+ 		// of mutated vars.  The true (then) edge will jump to join with the
+ 		// post-mutation values.  The join block will have block params for each
+ 		// mutated var that receives from both paths.
+-		l.bld.BrIf(condReg, thenLabel, nil, joinLabel, falseEdgeArgs)
++		l.lowerConditionBranch(st.Cond, thenLabel, joinLabel, nil, falseEdgeArgs)
+ 	}
+ 
+ 	// ── then branch ──
+@@ -1337,11 +1337,18 @@ func (l *lowerer) lowerWhile(st *WhileStmt) {
+ 
+ 	prevInLoopCtx := l.inLoopContext
+ 	l.inLoopContext = true
+-	cond := l.lowerCond(st.Cond)
+-	// True → body (no block params on body, no args needed).
+-	// False → exit (with block params, pass current head-env values).
+-	exitArgs := l.collectArgs(mutated)
+-	l.bld.BrIf(cond, bodyLabel, nil, exitLabel, exitArgs)
++	if bin, ok := st.Cond.(*BinExpr); ok && (bin.Op == "&&" || bin.Op == "||") {
++		// Capture the exit values before lowering a logical condition: its RHS
++		// may contain calls, and every condition path must carry head-env values.
++		exitArgs := l.collectArgs(mutated)
++		l.lowerConditionBranch(st.Cond, bodyLabel, exitLabel, nil, exitArgs)
++	} else {
++		cond := l.lowerCond(st.Cond)
++		exitArgs := l.collectArgs(mutated)
++		// True → body (no block params on body, no args needed).
++		// False → exit (with block params, pass current head-env values).
++		l.bld.BrIf(cond, bodyLabel, nil, exitLabel, exitArgs)
++	}
+ 
+ 	// ── loop_body ──
+ 	l.bld.SwitchToNewBlock(bodyLabel)
+@@ -1926,8 +1933,38 @@ func (l *lowerer) lowerCondExpr(ex *CondExpr) mir2.Reg {
+ 	return result
+ }
+ 
++// lowerLogicalBinExpr lowers && and || with the same short-circuit CFG as a
++// conditional expression.  The RHS is normalized through another conditional
++// whose leaves are boolean constants, rather than passing a flag-only comparison
++// result through a block parameter.  This keeps the result a canonical 0 or 1
++// on both the MIR2 VM and Z80 backend.
++func (l *lowerer) lowerLogicalBinExpr(ex *BinExpr) mir2.Reg {
++	trueExpr := &BoolLitExpr{Val: true}
++	falseExpr := &BoolLitExpr{Val: false}
++	rhsBool := &CondExpr{
++		Cond: ex.R,
++		Then: trueExpr,
++		Else: falseExpr,
++		Ty:   mir2.TyBool,
++	}
++
++	var result *CondExpr
++	if ex.Op == "&&" {
++		// a && b → if a { if b { true } else { false } } else { false }
++		result = &CondExpr{Cond: ex.L, Then: rhsBool, Else: falseExpr, Ty: mir2.TyBool}
++	} else {
++		// a || b → if a { true } else { if b { true } else { false } }
++		result = &CondExpr{Cond: ex.L, Then: trueExpr, Else: rhsBool, Ty: mir2.TyBool}
++	}
++	return l.lowerCondExpr(result)
++}
++
+ // lowerBinExpr lowers a binary expression.
+ func (l *lowerer) lowerBinExpr(ex *BinExpr) mir2.Reg {
++	if ex.Op == "&&" || ex.Op == "||" {
++		return l.lowerLogicalBinExpr(ex)
++	}
++
+ 	// Comparison operators → produce a flag (ClassFlag).
+ 	switch ex.Op {
+ 	case "==", "!=", "<", "<=", ">", ">=":
+@@ -2007,6 +2044,11 @@ func (l *lowerer) lowerUnaryExpr(ex *UnaryExpr) mir2.Reg {
+ // based on the operand type: i8/i16 → signed (CmpLt etc.), u8/u16 → unsigned (CmpUlt etc.).
+ // Eq/Ne are sign-agnostic (bit patterns match regardless of interpretation).
+ func (l *lowerer) lowerCond(e Expr) mir2.Reg {
++	// Unary ! already produces a comparison flag.  Do not compare that flag
++	// with zero as though it were a materialized boolean value.
++	if un, ok := e.(*UnaryExpr); ok && un.Op == "!" {
++		return l.lowerExpr(e)
++	}
+ 	if bin, ok := e.(*BinExpr); ok {
+ 		var cmp mir2.CmpCond
+ 		signed := mir2.IsSigned(bin.L.ExprTy())
+@@ -2056,6 +2098,34 @@ fallback:
+ 	return l.bld.Cmp(mir2.CmpNe, r, zero, mir2.ClassFlag, false)
+ }
+ 
++// lowerConditionBranch lowers a condition directly into the surrounding
++// control-flow edges.  Logical operators are recursively split into basic
++// blocks so the RHS is evaluated only on the required path.  Unlike lowering
++// a logical value and then comparing it with zero, this keeps the condition
++// as a flag and avoids an extra boolean join in if/while conditions.
++func (l *lowerer) lowerConditionBranch(e Expr, thenLabel, elseLabel string, thenArgs, elseArgs []mir2.Reg) {
++	if bin, ok := e.(*BinExpr); ok && (bin.Op == "&&" || bin.Op == "||") {
++		rhsLabel := l.fresh("logical_rhs")
++		if bin.Op == "&&" {
++			// LHS false goes directly to the surrounding else edge; LHS true
++			// evaluates the RHS in a fresh block.
++			l.lowerConditionBranch(bin.L, rhsLabel, elseLabel, nil, elseArgs)
++			l.bld.SwitchToNewBlock(rhsLabel)
++			l.lowerConditionBranch(bin.R, thenLabel, elseLabel, thenArgs, elseArgs)
++			return
++		}
++		// LHS true goes directly to the surrounding then edge; LHS false
++		// evaluates the RHS in a fresh block.
++		l.lowerConditionBranch(bin.L, thenLabel, rhsLabel, thenArgs, nil)
++		l.bld.SwitchToNewBlock(rhsLabel)
++		l.lowerConditionBranch(bin.R, thenLabel, elseLabel, thenArgs, elseArgs)
++		return
++	}
++
++	cond := l.lowerCond(e)
++	l.bld.BrIf(cond, thenLabel, thenArgs, elseLabel, elseArgs)
++}
++
+ // ── Environment helpers ───────────────────────────────────────────────────────
+ 
+ func cloneMap(m map[string]mir2.Reg) map[string]mir2.Reg {
+diff --git a/minzc/pkg/mir2/z80codegen.go b/minzc/pkg/mir2/z80codegen.go
+index 1136a80..6d83a50 100644
+--- a/minzc/pkg/mir2/z80codegen.go
++++ b/minzc/pkg/mir2/z80codegen.go
+@@ -851,6 +851,7 @@ type z80cg struct {
+ 	// curBlock is the block currently being code-generated.
+ 	// Set at the start of genBlock; used by materializePendingFlag for forward scans.
+ 	curBlock *Block
++	live     *LivenessResult // block liveness for the current function
+ 
+ 	// pendingFlagReg is the ClassFlag virtual register produced by the most
+ 	// recent genCmp that has not yet been consumed (by OR/AND/brif).
+@@ -1456,6 +1457,7 @@ func computeDeadConsts(f *Func, ar *AllocResult) map[Reg]bool {
+ 
+ func (g *z80cg) genFunc(f *Func) {
+ 	g.fn = f
++	g.live = ComputeLiveness(f)
+ 	g.cmpSwapped = make(map[Reg]bool)
+ 	g.cmpAndZero = make(map[Reg]bool)
+ 	g.cmpNeedsTwo = make(map[Reg]bool)
+@@ -5689,19 +5691,11 @@ func (g *z80cg) materializePendingAcc(upcomingInst *Inst) {
+ 	g.pendingAccReg = NoReg
+ }
+ 
+-// saveAccForCondRet saves A to a scratch register if a CMP is about to load a
+-// different vreg into A and there is a live vreg in A that the terminator or a
+-// successor block still needs.
+-//
+-// Originally this only covered TermCondRet (abs_val fix). Expanded to also
+-// cover TermBrIf: gcd(a,b) has CmpEq(b,0) that loads b into A, clobbering a
+-// which the then-branch returns.
++// saveAccForCondRet saves a live A value before a CMP that may load a
++// different vreg into A.  This covers conditional returns and branches,
++// including values inherited from a predecessor block.
+ func (g *z80cg) saveAccForCondRet(cmpInst *Inst) {
+-	if g.fn == nil || g.curBlock == nil {
+-		return
+-	}
+-	term := g.curBlock.Term
+-	if term == nil {
++	if g.fn == nil || g.curBlock == nil || g.curBlock.Term == nil {
+ 		return
+ 	}
+ 
+@@ -5711,60 +5705,97 @@ func (g *z80cg) saveAccForCondRet(cmpInst *Inst) {
+ 		return // lhs already in A, no clobber
+ 	}
+ 
+-	// Collect all vregs that the terminator and successor blocks need.
+-	// If any of them is currently in A, save A before the CMP clobbers it.
+-	liveInA := g.findVregInA()
++	// Find a vreg that is live after the comparison and currently in A.
++	liveInA := g.findVregInA(cmpInst)
+ 	if liveInA == NoReg {
+-		return // nothing in A worth saving
++		return // nothing live in A worth saving
+ 	}
+ 
+-	needed := false
+-	switch t := term.(type) {
+-	case *TermCondRet:
+-		for _, v := range t.Vals {
+-			if v == liveInA {
+-				needed = true
+-				break
+-			}
++	scratch := g.pickScratch8(cmpInst)
++	g.emitf("    LD %s, A    ; save live val before CMP", scratch)
++	g.physOverride[liveInA] = scratch
++}
++
++// findVregInA returns a vreg that is live immediately after cmp and currently
++// mapped to A, or NoReg if none.  The comparison's own operands are excluded:
++// they are consumed by the comparison and may need different operand handling.
++func (g *z80cg) findVregInA(cmp *Inst) Reg {
++	if g.fn == nil || g.curBlock == nil {
++		return NoReg
++	}
++	live := g.liveRegsAfterCmp(cmp)
++	regs := make([]Reg, 0, len(live))
++	for r := range live {
++		regs = append(regs, r)
++	}
++	sort.Slice(regs, func(i, j int) bool { return regs[i] < regs[j] })
++	for _, r := range regs {
++		if r == NoReg || r == cmp.Src[0] || r == cmp.Src[1] {
++			continue
+ 		}
+-		if !needed {
+-			// Check if the Then successor needs it
+-			needed = g.vregUsedInBlock(liveInA, t.Then)
++		if _, overridden := g.physOverride[r]; overridden {
++			continue
++		}
++		loc := g.ar.Loc(r)
++		if loc.Kind == LocReg && loc.Name == "A" {
++			return r
+ 		}
+-	case *TermBrIf:
+-		// Check if either successor uses the vreg in A
+-		needed = g.vregUsedInBlock(liveInA, t.Then) || g.vregUsedInBlock(liveInA, t.Else)
+-	case *TermBrIf2:
+-		needed = g.vregUsedInBlock(liveInA, t.Eq) ||
+-			g.vregUsedInBlock(liveInA, t.Lt) ||
+-			g.vregUsedInBlock(liveInA, t.Gt)
+-	}
+-
+-	if needed {
+-		scratch := g.pickScratch8(cmpInst)
+-		g.emitf("    LD %s, A    ; save ret val before CMP", scratch)
+-		g.physOverride[liveInA] = scratch
+ 	}
++	return NoReg
+ }
+ 
+-// findVregInA returns the vreg currently mapped to A, or NoReg if none.
+-func (g *z80cg) findVregInA() Reg {
+-	if g.fn == nil {
+-		return NoReg
++// liveRegsAfterCmp returns the virtual registers live immediately after cmp.
++// Start with the block's live-out set and terminator uses, then walk backward
++// through the instructions following cmp so later definitions are removed.
++func (g *z80cg) liveRegsAfterCmp(cmp *Inst) map[Reg]bool {
++	if g.curBlock == nil || g.live == nil || g.blockIdx >= len(g.live.LiveOut) {
++		return g.regsLiveAfterInst(cmp)
+ 	}
+-	// Check block params first (they're live-through the block)
+-	for _, bp := range g.curBlock.Params {
+-		if g.loc(bp.Dst) == "A" {
+-			return bp.Dst
++	live := g.live.LiveOut[g.blockIdx].Clone()
++	addTermUses(live, g.curBlock.Term)
++
++	cmpIdx := -1
++	for i, inst := range g.curBlock.Insts {
++		if inst == cmp {
++			cmpIdx = i
++			break
+ 		}
+ 	}
+-	// Check function params that might still be in A
+-	for _, cp := range g.fn.Contract.Params {
+-		if g.loc(cp.Reg) == "A" {
+-			return cp.Reg
++	if cmpIdx < 0 {
++		return g.regsLiveAfterInst(cmp)
++	}
++	for i := len(g.curBlock.Insts) - 1; i > cmpIdx; i-- {
++		inst := g.curBlock.Insts[i]
++		if inst.Dst != NoReg {
++			live.Remove(inst.Dst)
++		}
++		for _, r := range inst.ExtraRets {
++			if r != NoReg {
++				live.Remove(r)
++			}
++		}
++		for _, r := range inst.Src {
++			if r != NoReg {
++				live.Add(r)
++			}
++		}
++		for _, r := range inst.Args {
++			if r != NoReg {
++				live.Add(r)
++			}
++		}
++		if inst.Asm != nil {
++			for _, r := range inst.Asm.Ins {
++				if r != NoReg {
++					live.Add(r)
++				}
++			}
+ 		}
+ 	}
+-	return NoReg
++
++	result := make(map[Reg]bool)
++	live.Each(func(r Reg) { result[r] = true })
++	return result
+ }
+ 
+ // vregUsedInBlock checks if vreg is used in the instructions or terminator
+@@ -5802,8 +5833,8 @@ func (g *z80cg) genCmp(inst *Inst) {
+ 	// 1. Materialize any live ClassFlag register whose carry would be overwritten.
+ 	// 2. Save any live ClassAcc register whose A value would be overwritten by
+ 	//    the "LD A, imm" used to set up the CP operand.
+-	// 3. Save A if the block ends with TermCondRet and A holds a return value
+-	//    that would be clobbered by loading the CMP operand (ADR-0041 fix).
++	// 3. Save any other live value in A that would be clobbered by loading
++	//    the CMP operand, including values needed by a successor block.
+ 	// Both are saved to "D" (scratch) via physOverride; the OR-from-flag handler
+ 	// in genBinOp will then read them from "D" instead of from "F"/"A".
+ 	g.materializePendingFlag(inst)
+diff --git a/minzc/pkg/nanz/logical_test.go b/minzc/pkg/nanz/logical_test.go
+new file mode 100644
+index 0000000..53940b0
+--- /dev/null
++++ b/minzc/pkg/nanz/logical_test.go
+@@ -0,0 +1,244 @@
++package nanz_test
++
++import (
++	"testing"
++
++	"github.com/minz/minzc/pkg/hir"
++	"github.com/minz/minzc/pkg/mir2"
++	"github.com/minz/minzc/pkg/nanz"
++	"github.com/minz/minzc/pkg/pipeline"
++)
++
++func returnedBinary(t *testing.T, f *hir.Func) *hir.BinExpr {
++	t.Helper()
++	if f.Body == nil || len(f.Body.Body) == 0 {
++		t.Fatalf("function %s has no return expression", f.Name)
++	}
++	ret, ok := f.Body.Body[0].(*hir.ReturnStmt)
++	if !ok || ret.Val == nil {
++		t.Fatalf("function %s does not return a single expression", f.Name)
++	}
++	bin, ok := ret.Val.(*hir.BinExpr)
++	if !ok {
++		t.Fatalf("function %s return has type %T, want *hir.BinExpr", f.Name, ret.Val)
++	}
++	return bin
++}
++
++func TestLogicalOperatorPrecedence(t *testing.T) {
++	src := `
++fun or_and(a: u8, b: u8, c: u8) -> u8 {
++    return a || b && c
++}
++fun and_bitwise(a: u8, b: u8, c: u8) -> u8 {
++    return a && b | c
++}
++fun bitwise_xor(a: u8, b: u8, c: u8, d: u8) -> u8 {
++    return a | b xor c & d
++}
++fun shift_add(a: u8, b: u8, c: u8) -> u8 {
++    return a + b << c
++}
++`
++	m, err := nanz.Parse(src, "logical_precedence")
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	if len(m.Funcs) != 4 {
++		t.Fatalf("got %d functions, want 4", len(m.Funcs))
++	}
++
++	orAnd := returnedBinary(t, m.Funcs[0])
++	if orAnd.Op != "||" || orAnd.Ty != mir2.TyBool {
++		t.Fatalf("a || b && c: outer op = %q, type = %v; want ||, bool", orAnd.Op, orAnd.Ty)
++	}
++	if rhs, ok := orAnd.R.(*hir.BinExpr); !ok || rhs.Op != "&&" || rhs.Ty != mir2.TyBool {
++		t.Fatalf("a || b && c: RHS = %#v, want boolean && expression", orAnd.R)
++	}
++
++	andBitwise := returnedBinary(t, m.Funcs[1])
++	if andBitwise.Op != "&&" || andBitwise.Ty != mir2.TyBool {
++		t.Fatalf("a && b | c: outer op = %q, type = %v; want &&, bool", andBitwise.Op, andBitwise.Ty)
++	}
++	if rhs, ok := andBitwise.R.(*hir.BinExpr); !ok || rhs.Op != "|" {
++		t.Fatalf("a && b | c: RHS = %#v, want bitwise | expression", andBitwise.R)
++	}
++
++	bitwiseXor := returnedBinary(t, m.Funcs[2])
++	if bitwiseXor.Op != "|" {
++		t.Fatalf("a | b xor c & d: outer op = %q, want |", bitwiseXor.Op)
++	}
++	xor, ok := bitwiseXor.R.(*hir.BinExpr)
++	if !ok || xor.Op != "^" {
++		t.Fatalf("a | b xor c & d: RHS = %#v, want xor expression", bitwiseXor.R)
++	}
++	if and, ok := xor.R.(*hir.BinExpr); !ok || and.Op != "&" {
++		t.Fatalf("a | b xor c & d: xor RHS = %#v, want & expression", xor.R)
++	}
++
++	shiftAdd := returnedBinary(t, m.Funcs[3])
++	if shiftAdd.Op != "<<" {
++		t.Fatalf("a + b << c: outer op = %q, want <<", shiftAdd.Op)
++	}
++	if add, ok := shiftAdd.L.(*hir.BinExpr); !ok || add.Op != "+" {
++		t.Fatalf("a + b << c: LHS = %#v, want + expression", shiftAdd.L)
++	}
++}
++
++func TestLogicalShortCircuitAndCanonicalResult(t *testing.T) {
++	src := `
++global calls: u8 = 0
++
++fun bump() -> u8 {
++    calls = calls + 1
++    return calls
++}
++
++fun bump_zero() -> u8 {
++    calls = calls + 1
++    return 0
++}
++
++fun and_side(a: u8, b: u8) -> (u8, u8) {
++    let result = a && bump()
++    return (result, calls)
++}
++
++fun or_side(a: u8, b: u8) -> (u8, u8) {
++    let result = a || bump()
++    return (result, calls)
++}
++
++fun if_and(a: u8, b: u8) -> u8 {
++    if a && b {
++        return 1
++    }
++    return 0
++}
++
++fun if_and_side(a: u8, b: u8) -> (u8, u8) {
++    if a && bump() {
++        return (1, calls)
++    }
++    return (0, calls)
++}
++
++fun if_or_side(a: u8, b: u8) -> (u8, u8) {
++    if a || bump() {
++        return (1, calls)
++    }
++    return (0, calls)
++}
++
++fun if_nested_side(a: u8, b: u8) -> (u8, u8) {
++    if a && (b || bump()) {
++        return (1, calls)
++    }
++    return (0, calls)
++}
++
++fun while_and(a: u8, b: u8) -> u8 {
++    var n: u8 = 0
++    while n < a && b != 0 {
++        n = n + 1
++        b = 0
++    }
++    return n
++}
++
++fun while_and_side(a: u8, b: u8) -> (u8, u8) {
++    var n: u8 = 0
++    while a && bump() {
++        n = n + 1
++        a = 0
++    }
++    return (n, calls)
++}
++
++fun while_or_side(a: u8, b: u8) -> (u8, u8) {
++    var n: u8 = 0
++    while a || bump_zero() {
++        n = n + 1
++        a = 0
++    }
++    return (n, calls)
++}
++
++fun while_nested(a: u8) -> (u8, u8) {
++    var n: u8 = 0
++    while n < 2 && (a || bump()) {
++        n = n + 1
++    }
++    return (n, calls)
++}
++
++fun bool_and(a: u8, b: u8) -> bool {
++    return a && b
++}
++
++fun bool_or(a: u8, b: u8) -> bool {
++    return a || b
++}
++
++fun bool_nested_and(a: u8, b: u8, c: u8) -> bool {
++    return a && (b || c)
++}
++
++fun bool_nested_or(a: u8, b: u8, c: u8) -> bool {
++    return a || (b && c)
++}
++
++fun nested_side(a: u8, b: u8) -> (u8, u8) {
++    let result = a && (b || bump())
++    return (result, calls)
++}
++
++fun bool_not_and(a: u8, b: u8) -> bool {
++    return !a && b
++}
++
++assert and_side(0, 7) == (0, 0)
++assert and_side(2, 7) == (1, 1)
++assert or_side(2, 7) == (1, 0)
++assert or_side(0, 7) == (1, 1)
++assert if_and(2, 7) == 1
++assert if_and(0, 7) == 0
++assert if_and_side(0, 7) == (0, 0)
++assert if_and_side(2, 7) == (1, 1)
++assert if_or_side(2, 7) == (1, 0)
++assert if_or_side(0, 7) == (1, 1)
++assert if_nested_side(0, 7) == (0, 0)
++assert if_nested_side(2, 0) == (1, 1)
++assert if_nested_side(2, 7) == (1, 0)
++assert while_and(3, 7) == 1
++assert while_and(0, 7) == 0
++assert while_and_side(0, 7) == (0, 0)
++assert while_and_side(2, 7) == (1, 1)
++assert while_or_side(0, 7) == (0, 1)
++assert while_or_side(2, 7) == (1, 1)
++assert while_nested(2) == (2, 0)
++assert while_nested(0) == (2, 2)
++assert bool_and(2, 7) == 1
++assert bool_and(0, 7) == 0
++assert bool_or(2, 7) == 1
++assert bool_or(0, 7) == 1
++assert bool_nested_and(0, 7, 7) == 0
++assert bool_nested_and(2, 0, 7) == 1
++assert bool_nested_and(2, 0, 0) == 0
++assert bool_nested_or(2, 0, 0) == 1
++assert bool_nested_or(0, 2, 7) == 1
++assert bool_nested_or(0, 0, 0) == 0
++assert nested_side(0, 7) == (0, 0)
++assert nested_side(2, 0) == (1, 1)
++assert nested_side(2, 7) == (1, 0)
++assert bool_not_and(0, 7) == 1
++assert bool_not_and(2, 7) == 0
++`
++	m, err := nanz.Parse(src, "logical_short_circuit")
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	if _, err := pipeline.CompileHIR(m); err != nil {
++		t.Fatalf("compile and verify MIR2/Z80 assertions: %v", err)
++	}
++}
+diff --git a/minzc/pkg/nanz/parse.go b/minzc/pkg/nanz/parse.go
+index 513b89b..9a34121 100644
+--- a/minzc/pkg/nanz/parse.go
++++ b/minzc/pkg/nanz/parse.go
+@@ -111,7 +111,9 @@ const (
+ 	tokSlash      // /
+ 	tokPercent    // %
+ 	tokAmp        // &
++	tokAndAnd     // &&
+ 	tokPipe       // |
++	tokOrOr       // ||
+ 	tokCaret      // ^ (also used as pointer dereference)
+ 	tokTilde      // ~
+ 	tokLtLt       // <<
+@@ -218,6 +220,14 @@ func (l *lexer) tokenize() {
+ 			l.emit(tokColonColon, "::", line)
+ 			l.pos += 2
+ 			continue
++		case ch == '&' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '&':
++			l.emit(tokAndAnd, "&&", line)
++			l.pos += 2
++			continue
++		case ch == '|' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '|':
++			l.emit(tokOrOr, "||", line)
++			l.pos += 2
++			continue
+ 		case ch == '|' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '>':
+ 			l.emit(tokPipeGt, "|>", line)
+ 			l.pos += 2
+@@ -4397,23 +4407,25 @@ type binop struct {
+ }
+ 
+ var binops = map[tokKind]binop{
+-	tokPipe: {"|", 1},
++	tokOrOr:   {"||", 1},
++	tokAndAnd: {"&&", 2},
++	tokPipe:   {"|", 3},
+ 	// XOR uses the `xor` keyword operator (see parseBinary), not ^.
+ 	// ^ is reserved exclusively for postfix pointer dereference.
+-	tokAmp:     {"&", 3},
+-	tokEqEq:    {"==", 4},
+-	tokBangEq:  {"!=", 4},
+-	tokLt:      {"<", 5},
+-	tokLtEq:    {"<=", 5},
+-	tokGt:      {">", 5},
+-	tokGtEq:    {">=", 5},
+-	tokLtLt:    {"<<", 6},
+-	tokGtGt:    {">>", 6},
+-	tokPlus:    {"+", 7},
+-	tokMinus:   {"-", 7},
+-	tokStar:    {"*", 8},
+-	tokSlash:   {"/", 8},
+-	tokPercent: {"%", 8},
++	tokAmp:     {"&", 5},
++	tokEqEq:    {"==", 6},
++	tokBangEq:  {"!=", 6},
++	tokLt:      {"<", 7},
++	tokLtEq:    {"<=", 7},
++	tokGt:      {">", 7},
++	tokGtEq:    {">=", 7},
++	tokLtLt:    {"<<", 8},
++	tokGtGt:    {">>", 8},
++	tokPlus:    {"+", 9},
++	tokMinus:   {"-", 9},
++	tokStar:    {"*", 10},
++	tokSlash:   {"/", 10},
++	tokPercent: {"%", 10},
+ }
+ 
+ func (p *parser) parseBinary(minPrec int) (hir.Expr, error) {
+@@ -4471,10 +4483,10 @@ func (p *parser) parseBinary(minPrec int) (hir.Expr, error) {
+ 			}
+ 			continue
+ 		}
+-		// `xor`/`XOR` keyword operator — bitwise XOR (precedence 2, between | and &).
+-		if t.kind == tokIdent && (t.val == "xor" || t.val == "XOR") && minPrec < 2 {
++		// `xor`/`XOR` keyword operator — bitwise XOR (precedence 4, between | and &).
++		if t.kind == tokIdent && (t.val == "xor" || t.val == "XOR") && minPrec < 4 {
+ 			p.l.next()
+-			rhs, err := p.parseBinary(2)
++			rhs, err := p.parseBinary(4)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+@@ -4494,12 +4506,15 @@ func (p *parser) parseBinary(minPrec int) (hir.Expr, error) {
+ 		// Operator overloading: multi-dispatch by (lhsTy, rhsTy).
+ 		// Struct overloads match when lhsTy is nil (legacy) or exact.
+ 		// Scalar overloads match on exact type pair — enables widening mul, narrowing div, etc.
+-		if ovs, hasOv := p.opTable[bo.op]; hasOv {
+-			lTy := p.exprTy(lhs)
+-			rTy := p.exprTy(rhs)
+-			if ov, found := matchOpOverload(ovs, lTy, rTy); found {
+-				lhs = &hir.CallExpr{Fn: ov.funcName, Args: []hir.Expr{lhs, rhs}, Ty: ov.retTy}
+-				continue
++		// Logical operators are built-in boolean operations, never overload dispatch targets.
++		if bo.op != "&&" && bo.op != "||" {
++			if ovs, hasOv := p.opTable[bo.op]; hasOv {
++				lTy := p.exprTy(lhs)
++				rTy := p.exprTy(rhs)
++				if ov, found := matchOpOverload(ovs, lTy, rTy); found {
++					lhs = &hir.CallExpr{Fn: ov.funcName, Args: []hir.Expr{lhs, rhs}, Ty: ov.retTy}
++					continue
++				}
+ 			}
+ 		}
+ 		ty := resultTy(lhs.ExprTy(), rhs.ExprTy(), bo.op)
+@@ -5469,7 +5484,7 @@ func matchOpOverload(ovs []opOverload, lTy, rTy mir2.Ty) (opOverload, bool) {
+ 
+ func resultTy(l, r mir2.Ty, op string) mir2.Ty {
+ 	switch op {
+-	case "==", "!=", "<", "<=", ">", ">=":
++	case "==", "!=", "<", "<=", ">", ">=", "&&", "||":
+ 		return mir2.TyBool
+ 	}
+ 	if l == mir2.TyU16 || r == mir2.TyU16 {

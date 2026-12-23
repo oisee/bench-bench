@@ -97,6 +97,16 @@ executors:
   - {id: custom-cand-nemotron-i7-claude, provider: custom, model: cand-nemotron, harness: claude, effort: xhigh}
   #   CUSTOM_BASE_URL=http://192.168.8.107:8081/v1 CUSTOM_CONTEXT_WINDOW=131072 BENCH_TIME_SCALE=5 BENCH_RECORD=1 bin/bench.sh custom-cand-muse-i7-claude
   - {id: custom-cand-muse-i7-claude, provider: custom, model: cand-muse, harness: claude, effort: xhigh}
+  # December 2026, same i7 PC, Claude Code 2.1.288 at effort high, 262K server context (CUSTOM_CONTEXT_WINDOW = 0.95 x 262144).
+  # Mistral 5 Nano (NemoChonk-Nano-95B-A7B), Strata engine, Compact pack + DMTP5 drafts, both GPUs, one slot; subagents on (harness default):
+  #   CUSTOM_BASE_URL=http://<i7>:8794/v1 CUSTOM_CONTEXT_WINDOW=249036 BENCH_TIME_SCALE=5 BENCH_RECORD=1 bin/bench.sh custom-m5nano-strata-claude
+  - {id: custom-m5nano-strata-claude, provider: custom, model: nemochonk-compact, harness: claude, effort: high}
+  # The same with the Ultra pack; the server kept the model id nemochonk-compact, the run records say nemochonk-ultra:
+  - {id: custom-m5nano-ultra-strata-claude, provider: custom, model: nemochonk-ultra, harness: claude, effort: high}
+  # Muse Glimmer 1.5 30B INT4 Q4_K + DFlash-2 drafter, llama.cpp CUDA, both GPUs, one slot; subagents off (the run's
+  # sandbox disallowed the Agent and Workflow tools; that switch, BENCH_NO_SUBAGENTS=1, is not in this repository yet):
+  #   CUSTOM_BASE_URL=http://<i7>:8795/v1 CUSTOM_CONTEXT_WINDOW=249036 BENCH_TIME_SCALE=5 BENCH_RECORD=1 BENCH_NO_SUBAGENTS=1 bin/bench.sh custom-glimmer15-i7-claude
+  - {id: custom-glimmer15-i7-claude, provider: custom, model: muse-glimmer-1.5-int4, harness: claude, effort: high}
 
   # --- Control (Anthropic subscription) ---
   - {id: ant-opus-claude,   provider: anthropic, model: opus,         harness: claude, effort: high}

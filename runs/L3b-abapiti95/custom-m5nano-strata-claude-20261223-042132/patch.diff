@@ -1,0 +1,593 @@
+diff --git a/hir/abap/runtime.go b/hir/abap/runtime.go
+index 543d188..7fe46a7 100644
+--- a/hir/abap/runtime.go
++++ b/hir/abap/runtime.go
+@@ -125,10 +125,14 @@ func (e *emitter) runtime(t hir.Type) {
+ 		line("METHODS " + op + " IMPORTING p0 TYPE " + key + params + " RETURNING VALUE(result) TYPE REF TO " + name + ".")
+ 		method(op, "READ TABLE entries WITH KEY k = p0 ASSIGNING FIELD-SYMBOL(<row>).\nIF sy-subrc = 0.\n<row>-v = "+val+".\nELSE.\nAPPEND VALUE #( k = p0 v = "+val+" ) TO entries.\nENDIF.\nresult = me.\n")
+ 		if t.Kind == hir.OrderedMap {
+-			opt := e.typ(hir.T(hir.Optional, value))
++			resultType := hir.T(hir.Optional, value)
++			if value.Kind == hir.Optional {
++				resultType = value
++			}
++			opt := e.typ(resultType)
+ 			line("METHODS get IMPORTING p0 TYPE " + key + " RETURNING VALUE(result) TYPE " + opt + ".")
+ 			code := "READ TABLE entries WITH KEY k = p0 INTO DATA(row).\nIF sy-subrc = 0.\n"
+-			if value.IsRef() {
++			if value.Kind == hir.Optional || value.IsRef() {
+ 				code += "result = row-v.\n"
+ 			} else {
+ 				code += "result = NEW #( ).\nresult->has = abap_true.\nresult->value = row-v.\n"
+diff --git a/hir/golang/ops.go b/hir/golang/ops.go
+index 077f87f..f65a1e6 100644
+--- a/hir/golang/ops.go
++++ b/hir/golang/ops.go
+@@ -186,6 +186,9 @@ func (b *body) runtime(x *hir.Expr) string {
+ 	if (x.Op == "array.get" || x.Op == "array.shift" || x.Op == "array.pop") && x.X.Type.Args[0].Kind == hir.Optional && !x.Type.Args[0].IsRef() {
+ 		code += ".Value"
+ 	}
++	if x.Op == "map.get" && x.X.Type.Args[1].Kind == hir.Optional && !x.Type.Args[0].IsRef() {
++		code += ".Value"
++	}
+ 	if (x.Op == "map.keys" || x.Op == "map.values" || x.Op == "set.values") && x.Type.Args[0].IsRef() {
+ 		code = "referenceArray(" + code + ")"
+ 	}
+diff --git a/hir/runtime.go b/hir/runtime.go
+index 5466971..7b0a24e 100644
+--- a/hir/runtime.go
++++ b/hir/runtime.go
+@@ -202,7 +202,7 @@ func RuntimeSignature(op string, t Type) ([]Type, Type, bool) {
+ 	case "map.set":
+ 		return []Type{t.Args[0], t.Args[1]}, t, true
+ 	case "map.get":
+-		return []Type{t.Args[0]}, T(Optional, t.Args[1]), true
++		return []Type{t.Args[0]}, optionalOf(t.Args[1]), true
+ 	case "record.delete", "map.has", "set.has":
+ 		return []Type{t.Args[0]}, b, true
+ 	case "set.add":
+diff --git a/tsfront/anonymous_literal_regression_test.go b/tsfront/anonymous_literal_regression_test.go
+new file mode 100644
+index 0000000..31cc3a7
+--- /dev/null
++++ b/tsfront/anonymous_literal_regression_test.go
+@@ -0,0 +1,92 @@
++package tsfront
++
++import (
++	"testing"
++
++	"github.com/oisee/abapiti/hir"
++	"github.com/oisee/abapiti/hir/abap"
++	"github.com/oisee/abapiti/hir/golang"
++)
++
++func TestAnonymousLiteralStructuralLowering(t *testing.T) {
++	tests := map[string]string{
++		"unhinted return":               `export class Probe { make() { return {a: 1, b: "x"}; } }`,
++		"assignment":                    `export class Probe { run(): number { let value = {a: 1}; value = {a: 2}; return value.a; } }`,
++		"argument":                      `export class Probe { take(value: {a: number}): number { return value.a; } run(): number { return this.take({a: 1}); } }`,
++		"nested":                        `export class Probe { run(): number { const value = {inner: {a: 1, b: "x"}}; return value.inner.a; } }`,
++		"union argument":                `export class Probe { take(value: {a: number} | {b: string}): number { return 1; } run(): number { return this.take({a: 1}); } }`,
++		"optional argument":             `export class Probe { take(value: {a?: number} = {}): number { return value.a ?? 0; } run(): number { return this.take({}); } }`,
++		"optional union argument":       `export class Probe { take(value: {a: number} | undefined): number { return 1; } run(): number { return this.take({a: 1}); } }`,
++		"readonly view":                 `export class Probe { run(): number { const a: {value: number} = {value: 1}; const b: Readonly<{value: number}> = {value: 2}; return a.value + b.value; } }`,
++		"record":                        `export class Probe { run(): number { const value: Record<string, number> = {a: 1}; return value["a"]; } }`,
++		"optional record value":         `export class Probe { run(): number { const value: Record<string, number | undefined> = {a: 1, b: undefined}; return value["b"] ?? 0; } }`,
++		"empty inferred":                `export class Probe { run(): number { const value = {}; return 0; } }`,
++		"empty nested":                  `export class Probe { run(): number { const value = {inner: {}}; return 0; } }`,
++		"empty record":                  `export class Probe { run(): number { const value: Record<string, number> = {}; return 0; } }`,
++		"empty optional variable":       `export class Probe { run(): number { const value: {a?: number} = {}; return value.a ?? 0; } }`,
++		"empty union variable":          `export class Probe { run(): number { const value: {a?: number} | {b?: string} = {}; return 0; } }`,
++		"optional return":               `export class Probe { make(): {a: number} | undefined { return {a: 1}; } }`,
++		"union return":                  `export class Probe { make(): {a: number} | {b: string} { return {a: 1}; } }`,
++		"nested reordered":              `export class Probe { run(): number { const a = {outer: {first: 1, second: "x"}}; const b = {outer: {second: "y", first: 2}}; return a.outer.first + b.outer.first; } }`,
++		"readonly explicit":             `export class Probe { run(): number { const a: {readonly value: number} = {value: 1}; const b: {value: number} = {value: 2}; return a.value + b.value; } }`,
++		"array union element":           `export class Probe { run(): number { const values: ({a: number} | {b: string})[] = [{a: 1}]; return 0; } }`,
++		"conditional union":             `export class Probe { run(): number { const value = true ? {a: 1} : {b: "x"}; return 0; } }`,
++		"record nested empty":           `export class Probe { run(): number { const value: Record<string, {a?: number}> = {x: {}}; return 0; } }`,
++		"optional nested":               `export class Probe { run(): number { const value: {inner?: {a?: number}} = {inner: {}}; return value.inner?.a ?? 0; } }`,
++		"record assertion":              `export class Probe { run(): number { const value = {a: 1} as Record<string, number>; return value["a"]; } }`,
++		"any assertion":                 `export class Probe { run(): number { const value = {a: 1} as any; return 0; } }`,
++		"object annotation":             `export class Probe { run(): number { const value: object = {a: 1}; return 0; } }`,
++		"empty object annotation":       `export class Probe { run(): number { const value: object = {}; return 0; } }`,
++		"empty any annotation":          `export class Probe { run(): number { const value: any = {}; return 0; } }`,
++		"empty unhinted return":         `export class Probe { make() { return {}; } }`,
++		"empty inline type":             `export class Probe { make(): {} { return {}; } }`,
++		"empty inline argument":         `export class Probe { take(value: {}): number { return 1; } run(): number { return this.take({}); } }`,
++		"empty alias":                   `export class Probe { make(): Empty { return {}; } } type Empty = {};`,
++		"record spread":                 `export class Probe { run(): number { const base: Record<string, number> = {a: 1}; const value = {...base}; return 0; } }`,
++		"record spread property":        `export class Probe { run(): number { const base: Record<string, number> = {a: 1}; const value = {...base, b: 2}; return value["b"]; } }`,
++		"record spread return":          `export class Probe { make() { const base: Record<string, number> = {a: 1}; return {...base, b: 2}; } }`,
++		"parenthesized record spread":   `export class Probe { make() { const base: Record<string, number> = {a: 1}; return ({...base, b: 2}); } }`,
++		"parenthesized record variable": `export class Probe { run(): number { const base: Record<string, number> = {a: 1}; const value = ({...base, b: 2}); return value["b"]; } }`,
++		"record spread assignment":      `export class Probe { run(): number { const base: Record<string, number> = {a: 1}; let value = {...base}; value = {...base, b: 2}; return value["b"]; } }`,
++		"record spread argument":        `export class Probe { take(value: Record<string, number>): number { return value["b"]; } run(): number { const base: Record<string, number> = {a: 1}; return this.take({...base, b: 2}); } }`,
++		"optional record spread":        `export class Probe { run(base: Record<string, number> | undefined): number { const value = {...base, b: 2}; return 0; } }`,
++		"optional record value spread":  `export class Probe { run(): number { const base: Record<string, number | undefined> = {a: 1}; const value = {...base, b: 2}; return value["b"] ?? 0; } }`,
++		"mixed record spread":           `export class Probe { run(): number { const base: Record<string, number> = {a: 1}; const other = {b: "x"}; const value = {...base, ...other}; return 0; } }`,
++		"nested record spread":          `export class Probe { run(): number { const base: Record<string, number> = {a: 1}; const value = {inner: {...base}}; return 0; } }`,
++		"shape spread":                  `export class Probe { run(): number { const base = {a: 1, b: "x"}; const value = {...base, c: true}; return value.a; } }`,
++		"optional spread":               `export class Probe { run(): number { const base: {a?: number} = {}; const value = {...base}; return value.a ?? 0; } }`,
++	}
++	for name, source := range tests {
++		t.Run(name, func(t *testing.T) {
++			prog := lowerStatementsProbe(t, map[string]string{"probe.ts": source}, []string{"probe.ts"})
++			if len(hir.Verify(prog)) != 0 {
++				t.Fatal("HIR does not verify")
++			}
++			if _, err := abap.Emit(prog); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := golang.Emit(prog); err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
++}
++
++func TestAnonymousLiteralShapeReuse(t *testing.T) {
++	prog := lowerStatementsProbe(t, map[string]string{"probe.ts": `export class Probe {
++	 run(): number {
++	  const a = {first: 1, second: "x"};
++	  const b = {second: "y", first: 2};
++	  return a.first + b.first;
++	 }
++}`}, []string{"probe.ts"})
++	var shapes []*hir.Class
++	for _, c := range prog.Classes {
++		if len(c.Fields) == 2 && c.Ctor != nil {
++			shapes = append(shapes, c)
++		}
++	}
++	if len(shapes) != 1 {
++		t.Fatalf("got %d two-field shapes, want one reused shape", len(shapes))
++	}
++}
+diff --git a/tsfront/lower_class.go b/tsfront/lower_class.go
+index 291b90f..7f8190b 100644
+--- a/tsfront/lower_class.go
++++ b/tsfront/lower_class.go
+@@ -148,14 +148,14 @@ func (l *lowerer) dataInterfaceClass(node *ast.Node, i *hir.Interface) {
+ 		if m.QuestionToken() != nil && ft.Kind != hir.Optional {
+ 			ft = hir.T(hir.Optional, ft)
+ 		}
+-		c.Fields = append(c.Fields, hir.Field{Node: l.node(m), Name: name, Type: ft})
++		c.Fields = append(c.Fields, hir.Field{Node: l.node(m), Name: name, Type: ft, Readonly: m.ModifierFlags()&ast.ModifierFlagsReadonly != 0})
+ 		ctor.Params = append(ctor.Params, hir.Param{Name: name, Type: ft})
+ 		list = append(list, &hir.Stmt{Kind: hir.Assign, Node: l.node(m),
+ 			X: &hir.Expr{Kind: hir.FieldGet, Node: l.node(m), Name: name, Type: ft,
+ 				X: &hir.Expr{Kind: hir.This, Node: l.node(m), Type: hir.Ref(c.Name)}},
+ 			Y: hir.V(name, ft)})
+ 		if ms := m.Symbol(); ms != nil {
+-			l.fields[ms] = hir.Field{Node: l.node(m), Name: name, Type: ft}
++			l.fields[ms] = hir.Field{Node: l.node(m), Name: name, Type: ft, Readonly: m.ModifierFlags()&ast.ModifierFlagsReadonly != 0}
+ 		}
+ 	}
+ 	ctor.Body = hir.B(list...)
+@@ -415,6 +415,55 @@ func (l *lowerer) constructorSignature(m *ast.Node, c *hir.Class) {
+ 	}
+ }
+ 
++// recordReturnType recognizes an unannotated method whose direct returns all
++// construct the same record spread. Nested functions are separate signatures
++// and are not part of this method's result.
++func (l *lowerer) recordReturnType(node *ast.Node) (hir.Type, bool) {
++	if node.Type() != nil || node.Body() == nil {
++		return hir.Type{}, false
++	}
++	var returns []*ast.Node
++	var walk func(*ast.Node)
++	walk = func(n *ast.Node) {
++		if n == nil {
++			return
++		}
++		if n != node.Body() {
++			switch n.Kind {
++			case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
++				return
++			}
++		}
++		if n.Kind == ast.KindReturnStatement {
++			returns = append(returns, n)
++			return
++		}
++		n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
++	}
++	walk(node.Body())
++	if len(returns) == 0 {
++		return hir.Type{}, false
++	}
++	var result hir.Type
++	for _, r := range returns {
++		expr := r.AsReturnStatement().Expression
++		for expr != nil && expr.Kind == ast.KindParenthesizedExpression {
++			expr = expr.Expression()
++		}
++		if expr == nil || expr.Kind != ast.KindObjectLiteralExpression {
++			return hir.Type{}, false
++		}
++		before := len(l.diags)
++		typ, ok := l.recordSpreadType(expr)
++		l.diags = l.diags[:before]
++		if !ok || (result.Kind != "" && !result.Equal(typ)) {
++			return hir.Type{}, false
++		}
++		result = typ
++	}
++	return result, true
++}
++
+ // signature fills params and result of hm from the checker's signature.
+ func (l *lowerer) signature(node *ast.Node, hm *hir.Method) {
+ 	sig := l.ck.GetSignatureFromDeclaration(node)
+@@ -506,6 +555,11 @@ func (l *lowerer) signature(node *ast.Node, hm *hir.Method) {
+ 		}
+ 		if !inferred {
+ 			hm.Result = l.mapCheckerType(node, result)
++			if node.Type() == nil && result != nil && hm.Result.Kind == hir.ClassRef && strings.HasPrefix(hm.Result.Name, "shape.") {
++				if typ, ok := l.recordReturnType(node); ok {
++					hm.Result = typ
++				}
++			}
+ 		}
+ 	} else {
+ 		hm.Result = hir.T(hir.Void)
+diff --git a/tsfront/lower_expr.go b/tsfront/lower_expr.go
+index c57868d..8f99edd 100644
+--- a/tsfront/lower_expr.go
++++ b/tsfront/lower_expr.go
+@@ -2121,6 +2121,13 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 	if hint.Kind == hir.OrderedMap {
+ 		return l.recordLiteral(n, hint)
+ 	}
++	// An inferred literal with a record spread must retain the spread's
++	// arbitrary keys instead of being forced into the explicit-property shape.
++	if hint.Kind == "" || hint.Kind == hir.Void || (hint.Kind == hir.ClassRef && strings.HasPrefix(hint.Name, "shape.")) {
++		if typ, ok := l.recordSpreadType(n); ok {
++			return l.recordLiteral(n, typ)
++		}
++	}
+ 	var target *hir.Class
+ 	if hint.Kind == hir.ClassRef {
+ 		for _, c := range l.out.Classes {
+@@ -2168,7 +2175,7 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 					}
+ 				}
+ 			}
+-			if t := l.ck.GetTypeAtLocation(n); t != nil && t.Symbol() == nil {
++			if t := l.ck.GetTypeAtLocation(n); t != nil {
+ 				if c := l.synthFromProperties(n, l.ck.GetPropertiesOfType(t)); c != nil {
+ 					args := []*hir.Expr{}
+ 					for _, p := range c.Ctor.Params {
+diff --git a/tsfront/lower_expr2.go b/tsfront/lower_expr2.go
+index b3312b8..237be15 100644
+--- a/tsfront/lower_expr2.go
++++ b/tsfront/lower_expr2.go
+@@ -516,6 +516,129 @@ func (l *lowerer) viewCast(n *ast.Node, member string) (*hir.Expr, bool) {
+ 	return &hir.Expr{Kind: hir.Cast, Node: l.node(n), Type: vt, X: x}, true
+ }
+ 
++// recordClassFields returns the data fields copied by a class-shaped spread.
++func (l *lowerer) recordClassFields(t hir.Type) ([]hir.Field, bool) {
++	if t.Kind == hir.Optional && len(t.Args) == 1 {
++		t = t.Args[0]
++	}
++	if t.Kind != hir.ClassRef {
++		return nil, false
++	}
++	c := l.classByName(t.Name)
++	if c == nil {
++		return nil, false
++	}
++	return c.Fields, true
++}
++
++// joinRecordValue combines possible map value types without nesting optionals.
++func joinRecordValue(a, b hir.Type) hir.Type {
++	if a.Equal(b) {
++		return a
++	}
++	if a.Kind == hir.Dynamic || b.Kind == hir.Dynamic {
++		return hir.T(hir.Dynamic)
++	}
++	if a.Kind == hir.Optional && b.Equal(a.Args[0]) {
++		return a
++	}
++	if b.Kind == hir.Optional && a.Equal(b.Args[0]) {
++		return b
++	}
++	return hir.T(hir.Dynamic)
++}
++
++// recordSpreadType derives a map type when an object literal spreads a
++// record. The checker's fresh literal type only retains explicit properties,
++// so using its property list alone would discard the spread's arbitrary keys.
++func (l *lowerer) recordSpreadType(n *ast.Node) (hir.Type, bool) {
++	for n != nil && n.Kind == ast.KindParenthesizedExpression {
++		n = n.Expression()
++	}
++	if n == nil || n.Kind != ast.KindObjectLiteralExpression {
++		return hir.Type{}, false
++	}
++	props := n.AsObjectLiteralExpression().Properties.Nodes
++	var valueType hir.Type
++	var extra []hir.Type
++	found := false
++	invalid := false
++	for _, p := range props {
++		if p.Kind != ast.KindSpreadAssignment {
++			continue
++		}
++		t := l.ck.GetTypeAtLocation(p.Expression())
++		if t == nil {
++			invalid = true
++			continue
++		}
++		before := len(l.diags)
++		mapped := l.mapCheckerType(p.Expression(), t)
++		blocked := hasBlocking(l.diags[before:])
++		l.diags = l.diags[:before]
++		base := mapped
++		if mapped.Kind == hir.Optional && len(mapped.Args) == 1 {
++			base = mapped.Args[0]
++		}
++		if !blocked && base.Kind == hir.OrderedMap && len(base.Args) == 2 && base.Args[0].Kind == hir.String && base.Args[1].Kind != hir.Void {
++			if !found {
++				valueType = base.Args[1]
++				found = true
++			} else {
++				valueType = joinRecordValue(valueType, base.Args[1])
++			}
++			continue
++		}
++		if !blocked && base.Kind == hir.ClassRef {
++			if fields, ok := l.recordClassFields(base); ok {
++				for _, f := range fields {
++					if f.Type.Kind == hir.Void {
++						invalid = true
++					} else {
++						extra = append(extra, f.Type)
++					}
++				}
++				continue
++			}
++		}
++		invalid = true
++	}
++	if !found || invalid {
++		return hir.Type{}, false
++	}
++	for _, p := range props {
++		if p.Kind == ast.KindSpreadAssignment {
++			continue
++		}
++		var value *ast.Node
++		switch p.Kind {
++		case ast.KindPropertyAssignment:
++			value = p.Initializer()
++		case ast.KindShorthandPropertyAssignment:
++			value = p.Name()
++		default:
++			return hir.Type{}, false
++		}
++		t := l.ck.GetTypeAtLocation(value)
++		if t == nil {
++			return hir.Type{}, false
++		}
++		before := len(l.diags)
++		mapped := l.mapCheckerType(value, t)
++		blocked := hasBlocking(l.diags[before:])
++		l.diags = l.diags[:before]
++		if blocked || mapped.Kind == hir.Void {
++			return hir.Type{}, false
++		}
++		valueType = joinRecordValue(valueType, mapped)
++	}
++	for _, t := range extra {
++		valueType = joinRecordValue(valueType, t)
++	}
++	l.diagf(n, "note-record-spread", "object literal with a record spread lowered as an insertion-ordered map")
++	return hir.T(hir.OrderedMap, hir.T(hir.String), valueType), true
++}
++
+ // recordLiteral lowers an object literal whose contextual type is an
+ // index-signature record: a fresh map, spread operands copy their entries,
+ // literal and computed (constant) keys are set.
+@@ -526,19 +649,75 @@ func (l *lowerer) recordLiteral(n *ast.Node, typ hir.Type) *hir.Expr {
+ 		switch p.Kind {
+ 		case ast.KindSpreadAssignment:
+ 			sv := l.expr(p.Expression())
+-			if sv == nil || sv.Type.Kind != hir.OrderedMap {
++			if sv == nil {
++				l.diagf(p, "unsupported-type", "record spread needs a map")
++				return nil
++			}
++			if sv.Type.Kind == hir.ClassRef || (sv.Type.Kind == hir.Optional && len(sv.Type.Args) == 1 && sv.Type.Args[0].Kind == hir.ClassRef) {
++				fields, ok := l.recordClassFields(sv.Type)
++				if !ok || keyT.Kind != hir.String {
++					l.diagf(p, "unsupported-type", "record spread needs a map or lowered shape")
++					return nil
++				}
++				optional := sv.Type.Kind == hir.Optional
++				var source *hir.Expr
++				if optional {
++					present := l.tempInit(p, sv.Type, sv)
++					source = &hir.Expr{Kind: hir.Narrow, Node: l.node(p), Type: sv.Type.Args[0], X: present}
++				} else {
++					source = l.tempInit(p, sv.Type, sv)
++				}
++				l.diagf(p, "note-object-spread", "record spread copies shape fields")
++				var copies []*hir.Stmt
++				for _, f := range fields {
++					value := l.coerce(&hir.Expr{Kind: hir.FieldGet, Node: l.node(p), Name: f.Name, Type: f.Type, X: source}, valT)
++					if value == nil {
++						return nil
++					}
++					copies = append(copies, &hir.Stmt{Kind: hir.ExprStmt, Node: l.node(p),
++						X: l.rtOp("map.set", m, typ, hir.L(keyT, f.Name), value)})
++				}
++				if optional && len(copies) > 0 {
++					absent := &hir.Expr{Kind: hir.IsUndefined, Node: l.node(p), Type: hir.T(hir.Bool), X: source.X}
++					l.pendStmt(&hir.Stmt{Kind: hir.If, Node: l.node(p), X: &hir.Expr{Kind: hir.Unary, Node: l.node(p), Op: "!", Type: hir.T(hir.Bool), X: absent}, Body: hir.B(copies...)})
++				} else {
++					for _, copy := range copies {
++						l.pendStmt(copy)
++					}
++				}
++				continue
++			}
++			var source *hir.Expr
++			optional := false
++			if sv.Type.Kind == hir.Optional && len(sv.Type.Args) == 1 && sv.Type.Args[0].Kind == hir.OrderedMap {
++				present := l.tempInit(p, sv.Type, sv)
++				source = &hir.Expr{Kind: hir.Narrow, Node: l.node(p), Type: sv.Type.Args[0], X: present}
++				optional = true
++			} else if sv.Type.Kind == hir.OrderedMap {
++				source = l.tempInit(p, sv.Type, sv)
++			} else {
+ 				l.diagf(p, "unsupported-type", "record spread needs a map")
+ 				return nil
+ 			}
+-			sv = l.tempInit(p, sv.Type, sv)
+ 			l.diagf(p, "note-object-spread", "record spread copies the entries")
+ 			l.serial++
+ 			k := "k" + itoa(l.serial)
+-			l.pendStmt(&hir.Stmt{Kind: hir.ForEach, Node: l.node(p), Name: k, Type: keyT,
+-				X: l.rtOp("map.keys", sv, hir.T(hir.Array, keyT)),
++			get := l.rtOp("map.get", source, hir.T(hir.Optional, source.Type.Args[1]), hir.V(k, keyT))
++			value := get
++			if source.Type.Args[1].Kind != hir.Optional {
++				value = &hir.Expr{Kind: hir.Narrow, Node: l.node(p), Type: source.Type.Args[1], X: get}
++			}
++			value = l.coerce(value, valT)
++			loop := &hir.Stmt{Kind: hir.ForEach, Node: l.node(p), Name: k, Type: keyT,
++				X: l.rtOp("map.keys", source, hir.T(hir.Array, keyT)),
+ 				Body: hir.B(&hir.Stmt{Kind: hir.ExprStmt, Node: l.node(p),
+-					X: l.rtOp("map.set", m, typ, hir.V(k, keyT),
+-						l.coerce(&hir.Expr{Kind: hir.Narrow, Type: sv.Type.Args[1], X: l.rtOp("map.get", sv, hir.T(hir.Optional, sv.Type.Args[1]), hir.V(k, keyT))}, valT))})})
++					X: l.rtOp("map.set", m, typ, hir.V(k, keyT), value)})}
++			if optional {
++				absent := &hir.Expr{Kind: hir.IsUndefined, Node: l.node(p), Type: hir.T(hir.Bool), X: source.X}
++				l.pendStmt(&hir.Stmt{Kind: hir.If, Node: l.node(p), X: &hir.Expr{Kind: hir.Unary, Node: l.node(p), Op: "!", Type: hir.T(hir.Bool), X: absent}, Body: hir.B(loop)})
++			} else {
++				l.pendStmt(loop)
++			}
+ 		case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment:
+ 			var keyExpr *hir.Expr
+ 			var value *ast.Node
+@@ -564,7 +743,11 @@ func (l *lowerer) recordLiteral(n *ast.Node, typ hir.Type) *hir.Expr {
+ 			if keyExpr == nil {
+ 				return nil
+ 			}
+-			l.hint = hir.T(hir.Optional, valT)
++			valueHint := valT
++			if valT.Kind != hir.Optional {
++				valueHint = hir.T(hir.Optional, valT)
++			}
++			l.hint = valueHint
+ 			v := l.expr(value)
+ 			l.hint = hir.Type{}
+ 			if v == nil {
+diff --git a/tsfront/lower_stmt.go b/tsfront/lower_stmt.go
+index 15e8d2a..c06e345 100644
+--- a/tsfront/lower_stmt.go
++++ b/tsfront/lower_stmt.go
+@@ -363,6 +363,11 @@ func (l *lowerer) varDecl(d *ast.Node) []*hir.Stmt {
+ 				// lowered result is the declared data interface.
+ 				typ = x.Type
+ 			}
++			if d.Type() == nil && (init.Kind == ast.KindObjectLiteralExpression || init.Kind == ast.KindParenthesizedExpression) && typ.Kind == hir.ClassRef && strings.HasPrefix(typ.Name, "shape.") && x.Type.Kind == hir.OrderedMap {
++				// A record spread is lowered to a map even though the fresh
++				// checker type only exposes its explicit properties.
++				typ = x.Type
++			}
+ 			// An initializer that yields an optional (map lookups, optional
+ 			// chains) makes the local optional even when the declared type
+ 			// does not spell it out.
+diff --git a/tsfront/lower_types.go b/tsfront/lower_types.go
+index a697fe5..1c98682 100644
+--- a/tsfront/lower_types.go
++++ b/tsfront/lower_types.go
+@@ -548,8 +548,10 @@ func (l *lowerer) mapCheckerType(n *ast.Node, t *checker.Type) hir.Type {
+ 			l.diags = l.diags[:before]
+ 		}
+ 		// Anonymous object shapes (fresh literal types included): synthesize
+-		// from the members.
+-		if props := l.ck.GetPropertiesOfType(t); len(props) > 0 {
++		// from the members. Empty object literals also have a structural
++		// shape, but other empty object-like types must keep their diagnostics.
++		props := l.ck.GetPropertiesOfType(t)
++		if len(props) > 0 || n.Kind == ast.KindTypeLiteral || t.ObjectFlags()&checker.ObjectFlagsObjectLiteral != 0 || (t.Symbol() != nil && t.Symbol().Flags&ast.SymbolFlagsObjectLiteral != 0) {
+ 			if c := l.synthFromProperties(n, props); c != nil {
+ 				return hir.Ref(c.Name)
+ 			}
+@@ -566,6 +568,26 @@ func (l *lowerer) mapCheckerType(n *ast.Node, t *checker.Type) hir.Type {
+ 	return hir.T(hir.Void)
+ }
+ 
++// propertyReadonly reports readonly property metadata from either a mapped
++// checker symbol or its source declaration.
++func propertyReadonly(p *ast.Symbol) bool {
++	if p == nil {
++		return false
++	}
++	if p.CheckFlags&ast.CheckFlagsReadonly != 0 {
++		return true
++	}
++	if p.ValueDeclaration != nil && ast.GetCombinedModifierFlags(p.ValueDeclaration)&ast.ModifierFlagsReadonly != 0 {
++		return true
++	}
++	for _, d := range p.Declarations {
++		if d != nil && ast.GetCombinedModifierFlags(d)&ast.ModifierFlagsReadonly != 0 {
++			return true
++		}
++	}
++	return false
++}
++
+ // synthFromProperties builds a shape class from a list of property symbols.
+ func (l *lowerer) synthFromProperties(n *ast.Node, props []*ast.Symbol) *hir.Class {
+ 	var fields []hir.Field
+@@ -592,7 +614,7 @@ func (l *lowerer) synthFromProperties(n *ast.Node, props []*ast.Symbol) *hir.Cla
+ 		if p.Flags&ast.SymbolFlagsOptional != 0 && ft.Kind != hir.Optional {
+ 			ft = hir.T(hir.Optional, ft)
+ 		}
+-		fields = append(fields, hir.Field{Node: l.node(n), Name: p.Name, Type: ft})
++		fields = append(fields, hir.Field{Node: l.node(n), Name: p.Name, Type: ft, Readonly: propertyReadonly(p)})
+ 		fmt.Fprintf(&identity, "%q:%s;", p.Name, ft.String())
+ 	}
+ 	// Required and optional reference properties have one physical layout.
+@@ -701,8 +723,9 @@ func (l *lowerer) synthFromProperties(n *ast.Node, props []*ast.Symbol) *hir.Cla
+ 	ctor := &hir.Method{Node: l.node(n), Name: "constructor", Result: hir.T(hir.Void)}
+ 	var list []*hir.Stmt
+ 	for idx, p := range props {
+-		ft := fields[idx].Type
+-		c.Fields = append(c.Fields, hir.Field{Node: l.node(n), Name: p.Name, Type: ft})
++		field := fields[idx]
++		ft := field.Type
++		c.Fields = append(c.Fields, field)
+ 		// Reference fields share one physical layout with their optional
+ 		// views, so the constructor accepts an absent reference and stores
+ 		// it as the initial reference.
+@@ -717,9 +740,9 @@ func (l *lowerer) synthFromProperties(n *ast.Node, props []*ast.Symbol) *hir.Cla
+ 			X: &hir.Expr{Kind: hir.FieldGet, Node: l.node(n), Name: p.Name, Type: ft,
+ 				X: &hir.Expr{Kind: hir.This, Node: l.node(n), Type: hir.Ref(key)}},
+ 			Y: value})
+-		l.fields[p] = hir.Field{Node: l.node(n), Name: p.Name, Type: ft}
++		l.fields[p] = field
+ 		if p.Parent != nil {
+-			l.fieldsBy[p.Parent.Name+"."+p.Name] = hir.Field{Node: l.node(n), Name: p.Name, Type: ft}
++			l.fieldsBy[p.Parent.Name+"."+p.Name] = field
+ 		}
+ 	}
+ 	ctor.Body = hir.B(list...)
+@@ -811,7 +834,7 @@ func (l *lowerer) synthFromAlias(n *ast.Node, sym *ast.Symbol) *hir.Class {
+ 		if m.QuestionToken() != nil && ft.Kind != hir.Optional {
+ 			ft = hir.T(hir.Optional, ft)
+ 		}
+-		f := hir.Field{Node: l.node(m), Name: m.Name().Text(), Type: ft}
++		f := hir.Field{Node: l.node(m), Name: m.Name().Text(), Type: ft, Readonly: m.ModifierFlags()&ast.ModifierFlagsReadonly != 0}
+ 		c.Fields = append(c.Fields, f)
+ 		if ms := m.Symbol(); ms != nil {
+ 			l.fields[ms] = f

@@ -1,0 +1,50 @@
+diff --git a/tools/sql-literals.mjs b/tools/sql-literals.mjs
+index 70787f8..5334a00 100644
+--- a/tools/sql-literals.mjs
++++ b/tools/sql-literals.mjs
+@@ -25,8 +25,44 @@
+  *  An escaped quote (`''`) is left alone, and nothing outside a literal is
+  *  touched: a column name, a keyword and the spacing of the statement mean
+  *  what they meant. */
++// Keep the last doubled quote so an unfinished literal can backtrack to it,
++// just as the old regexp did, without asking the regexp engine to recurse.
++function literalEnd(sql, start) {
++  let cursor = start + 1;
++  let lastPair = -1;
++  while (cursor < sql.length) {
++    const quote = sql.indexOf("'", cursor);
++    if (quote < 0) break;
++    if (sql[quote + 1] === "'") {
++      lastPair = quote;
++      cursor = quote + 2;
++    } else {
++      return quote;
++    }
++  }
++  return lastPair;
++}
++
+ export function trimLiterals(sql) {
+-  return sql.replace(/'((?:[^']|'')*)'/g, (m, inner) => "'" + inner.replace(/ +$/, "") + "'");
++  const parts = [];
++  let copied = 0;
++  let cursor = 0;
++  while (cursor < sql.length) {
++    const start = sql.indexOf("'", cursor);
++    if (start < 0) break;
++    const end = literalEnd(sql, start);
++    if (end < 0) {
++      cursor = start + 1;
++      continue;
++    }
++    let innerEnd = end;
++    while (innerEnd > start + 1 && sql[innerEnd - 1] === " ") innerEnd--;
++    parts.push(sql.slice(copied, start), "'", sql.slice(start + 1, innerEnd), "'");
++    copied = end + 1;
++    cursor = copied;
++  }
++  parts.push(sql.slice(copied));
++  return parts.join("");
+ }
+ 
+ /**

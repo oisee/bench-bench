@@ -42,6 +42,9 @@ NAMES = {
     "custom-cand-flint-i7-claude": ("Flint Q4_K_M (i7)", "claude"),
     "custom-cand-nemotron-i7-claude": ("Nemotron 3.5 Lightning 30B-A3B (i7)", "claude"),
     "custom-cand-muse-i7-claude": ("Muse Glimmer 30B + DFlash (i7)", "claude"),
+    "custom-m5nano-strata-claude": ("Mistral 5 Nano Compact, Strata (i7)", "claude"),
+    "custom-m5nano-ultra-strata-claude": ("Mistral 5 Nano Ultra, Strata (i7)", "claude"),
+    "custom-glimmer15-i7-claude": ("Muse Glimmer 1.5 30B + DFlash-2 (i7)", "claude"),
 }
 CRITICS = {"S-sol": "Sol · Codex", "S-opus": "Opus · Claude Code", "S-fable": "Fable · Claude Code",
            "S-glm": "GLM-5.3 · Claude Code", "S-glm-pi": "GLM-5.3 · Pi", "S-qwen-pi": "Qwen 3.7+ · Pi"}

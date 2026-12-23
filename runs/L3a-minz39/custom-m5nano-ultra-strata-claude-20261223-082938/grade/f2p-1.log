@@ -1,0 +1,5 @@
+--- FAIL: TestLogicalShortCircuit (0.00s)
+    logical_short_circuit_test.go:75: line 16: &: expected addressable name, field, or index
+FAIL
+FAIL	github.com/minz/minzc/pkg/nanz	0.005s
+FAIL
