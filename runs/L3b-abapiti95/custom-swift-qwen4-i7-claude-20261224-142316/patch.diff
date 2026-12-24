@@ -1,0 +1,446 @@
+diff --git a/tsfront/lower_expr.go b/tsfront/lower_expr.go
+index c57868d..0bb6feb 100644
+--- a/tsfront/lower_expr.go
++++ b/tsfront/lower_expr.go
+@@ -2101,9 +2101,10 @@ func (l *lowerer) asExpression(n *ast.Node) *hir.Expr {
+ 	return x
+ }
+ 
+-// objectLiteral lowers { ... } whose contextual type is a named alias shape,
+-// by constructing the synthesized class; spread properties copy the fields of
+-// the spread value first.
++// objectLiteral lowers { ... } by constructing the class of its target shape:
++// the named alias/interface class of the contextual type, or — when no named
++// shape exists — the structural shape synthesized from the literal's own field
++// layout. Spread properties copy the fields of the spread value first.
+ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 	hint := l.hint
+ 	if hint.Kind == hir.Optional && len(hint.Args) == 1 {
+@@ -2146,12 +2147,24 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 	}
+ 	if target == nil {
+ 		// An empty literal with a shape hint constructs the shape with
+-		// absent optionals; a synthesized checker shape otherwise.
++		// absent optionals; a synthesized checker shape otherwise. Without
++		// any contextual shape the literal's own (empty) layout is the
++		// shape: a fresh structural class every empty literal reuses.
+ 		props := n.AsObjectLiteralExpression().Properties.Nodes
+ 		if len(props) == 0 {
++			// `named` records a contextual type that already names a lowered
++			// declaration: an interface view, or a class this lowering cannot
++			// build with absent optionals. Those stay refused; every other
++			// contextual type (a union collapsed to the object root, `object`,
++			// none at all) takes the structural shape.
++			named := hint.Kind == hir.InterfaceRef
+ 			if hint.Kind == hir.ClassRef {
+ 				for _, c := range l.out.Classes {
+-					if c.Name != hint.Name || c.Ctor == nil {
++					if c.Name != hint.Name {
++						continue
++					}
++					named = true
++					if c.Ctor == nil {
+ 						continue
+ 					}
+ 					args := []*hir.Expr{}
+@@ -2168,22 +2181,30 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 					}
+ 				}
+ 			}
+-			if t := l.ck.GetTypeAtLocation(n); t != nil && t.Symbol() == nil {
+-				if c := l.synthFromProperties(n, l.ck.GetPropertiesOfType(t)); c != nil {
+-					args := []*hir.Expr{}
+-					for _, p := range c.Ctor.Params {
+-						if p.Type.Kind != hir.Optional {
+-							return nil
++			if !named {
++				if t := l.ck.GetTypeAtLocation(n); t != nil {
++					if c := l.synthFromProperties(n, l.ck.GetPropertiesOfType(t)); c != nil {
++						args := []*hir.Expr{}
++						for _, p := range c.Ctor.Params {
++							if p.Type.Kind != hir.Optional {
++								return nil
++							}
++							args = append(args, &hir.Expr{Kind: hir.Lit, Type: p.Type})
+ 						}
+-						args = append(args, &hir.Expr{Kind: hir.Lit, Type: p.Type})
++						return &hir.Expr{Kind: hir.New, Node: l.node(n), Type: hir.Ref(c.Name), Args: args}
+ 					}
+-					return &hir.Expr{Kind: hir.New, Node: l.node(n), Type: hir.Ref(c.Name), Args: args}
+ 				}
+ 			}
+ 		}
+ 		l.diagf(n, "unsupported-type", "object literal needs a named lowered shape")
+ 		return nil
+ 	}
++	if target.Ctor == nil {
++		// An abstract class (or any shape without a constructor) is not a
++		// constructible target; refuse it instead of building a partial new.
++		l.diagf(n, "unsupported-type", "object literal cannot construct %s without a constructor", target.Name)
++		return nil
++	}
+ 	ctor := target.Ctor
+ 	props := n.AsObjectLiteralExpression().Properties.Nodes
+ 	args := make([]*hir.Expr, len(ctor.Params))
+diff --git a/tsfront/lower_types.go b/tsfront/lower_types.go
+index a697fe5..58a0969 100644
+--- a/tsfront/lower_types.go
++++ b/tsfront/lower_types.go
+@@ -549,10 +549,18 @@ func (l *lowerer) mapCheckerType(n *ast.Node, t *checker.Type) hir.Type {
+ 		}
+ 		// Anonymous object shapes (fresh literal types included): synthesize
+ 		// from the members.
+-		if props := l.ck.GetPropertiesOfType(t); len(props) > 0 {
++		props := l.ck.GetPropertiesOfType(t)
++		if len(props) > 0 {
+ 			if c := l.synthFromProperties(n, props); c != nil {
+ 				return hir.Ref(c.Name)
+ 			}
++		} else if len(l.ck.GetSignaturesOfType(t, checker.SignatureKindCall)) == 0 {
++			// A propertyless object type (`{}`, an empty interface) carries no
++			// members: the shared empty structural shape is its representation.
++			if c := l.synthFromProperties(n, nil); c != nil {
++				l.diagf(n, "note-anonymous-shape", "propertyless object type lowered as the empty structural shape")
++				return hir.Ref(c.Name)
++			}
+ 		}
+ 		l.diagf(n, "unsupported-type", "checker type %s is not a lowered declaration", l.ck.TypeToString(t))
+ 		return hir.T(hir.Void)
+diff --git a/tsfront/objectlit_test.go b/tsfront/objectlit_test.go
+new file mode 100644
+index 0000000..e356f06
+--- /dev/null
++++ b/tsfront/objectlit_test.go
+@@ -0,0 +1,102 @@
++package tsfront
++
++import (
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/oisee/abapiti/hir"
++	"github.com/oisee/abapiti/hir/abap"
++	"github.com/oisee/abapiti/hir/golang"
++)
++
++// objlitProbes are the anonymous object literal sources: literals whose
++// structural type has no named class or alias must still lower, verify and
++// emit through both backends.
++var objlitProbes = []string{
++	"assign", "argret", "nested", "order", "readonly_view",
++	"optional", "empty_contextual", "empty_union", "object_root",
++	"record", "spread", "empty_type",
++}
++
++func TestObjectLiteralLowering(t *testing.T) {
++	for _, name := range objlitProbes {
++		t.Run(name, func(t *testing.T) {
++			prog, diags := lowerProbe(t, filepath.Join("testdata", "objlit", name))
++			for _, d := range diags {
++				if !strings.HasPrefix(d.Category, "note-") {
++					t.Fatal(d)
++				}
++			}
++			if errs := hir.Verify(prog); len(errs) > 0 {
++				t.Fatal(errs)
++			}
++			if _, _, err := abap.EmitNamed(prog); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := golang.Emit(prog); err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
++}
++
++// objlitShapes lists the synthesized shape classes of a probe.
++func objlitShapes(t *testing.T, name string) []string {
++	t.Helper()
++	prog, _ := lowerProbe(t, filepath.Join("testdata", "objlit", name))
++	var out []string
++	for _, c := range prog.Classes {
++		if strings.HasPrefix(c.Name, "shape.") {
++			out = append(out, c.Name)
++		}
++	}
++	return out
++}
++
++// Equivalent field layouts share one synthesized shape, whatever order the
++// literals declare their properties in and whether the view is readonly.
++func TestObjectLiteralShapeReuse(t *testing.T) {
++	for _, name := range []string{"order", "readonly_view"} {
++		t.Run(name, func(t *testing.T) {
++			shapes := objlitShapes(t, name)
++			if len(shapes) != 1 {
++				t.Fatalf("%s: %d synthesized shapes, want 1: %v", name, len(shapes), shapes)
++			}
++		})
++	}
++}
++
++// A record-like literal stays a map: no class shape is forced on it.
++func TestObjectLiteralRecordStaysAMap(t *testing.T) {
++	if shapes := objlitShapes(t, "record"); len(shapes) != 0 {
++		t.Fatalf("record literal forced into %v", shapes)
++	}
++}
++
++// Optional properties keep their absence in the synthesized shape.
++func TestObjectLiteralOptionalPreserved(t *testing.T) {
++	prog, _ := lowerProbe(t, filepath.Join("testdata", "objlit", "optional"))
++	var found map[string]hir.Type
++	for _, c := range prog.Classes {
++		if !strings.HasPrefix(c.Name, "shape.") {
++			continue
++		}
++		found = map[string]hir.Type{}
++		for _, f := range c.Fields {
++			found[f.Name] = f.Type
++		}
++	}
++	if found == nil {
++		t.Fatal("no synthesized shape")
++	}
++	if got := found["b"]; got.Kind != hir.Optional {
++		t.Errorf("field b is %s, want optional", got)
++	}
++	if got := found["c"]; got.Kind != hir.Optional {
++		t.Errorf("field c is %s, want optional", got)
++	}
++	if got := found["a"]; got.Kind != hir.Number {
++		t.Errorf("field a is %s, want number", got)
++	}
++}
+diff --git a/tsfront/testdata/objlit/argret/input.ts b/tsfront/testdata/objlit/argret/input.ts
+new file mode 100644
+index 0000000..10139dd
+--- /dev/null
++++ b/tsfront/testdata/objlit/argret/input.ts
+@@ -0,0 +1,7 @@
++export function make(): { name: string; size: number } {
++  return { name: "n", size: 2 };
++}
++export function take(p: { name: string; size: number }): number {
++  return p.size;
++}
++export const v = take(make());
+diff --git a/tsfront/testdata/objlit/argret/tsconfig.json b/tsfront/testdata/objlit/argret/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/argret/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/assign/input.ts b/tsfront/testdata/objlit/assign/input.ts
+new file mode 100644
+index 0000000..a8b1d27
+--- /dev/null
++++ b/tsfront/testdata/objlit/assign/input.ts
+@@ -0,0 +1,6 @@
++export function use(p: { x: number; y: number }): number {
++  return p.x + p.y;
++}
++export const a = use({ x: 1, y: 2 });
++export const b: { x: number; y: number } = { x: 3, y: 4 };
++export const c = use(b);
+diff --git a/tsfront/testdata/objlit/assign/tsconfig.json b/tsfront/testdata/objlit/assign/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/assign/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/empty_contextual/input.ts b/tsfront/testdata/objlit/empty_contextual/input.ts
+new file mode 100644
+index 0000000..b2988f1
+--- /dev/null
++++ b/tsfront/testdata/objlit/empty_contextual/input.ts
+@@ -0,0 +1,5 @@
++export function f(p: { a?: number; b?: string }): number {
++  return p.a ?? 0;
++}
++export const v = f({});
++export const w: { a?: number } = {};
+diff --git a/tsfront/testdata/objlit/empty_contextual/tsconfig.json b/tsfront/testdata/objlit/empty_contextual/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/empty_contextual/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/empty_type/input.ts b/tsfront/testdata/objlit/empty_type/input.ts
+new file mode 100644
+index 0000000..e7c84bf
+--- /dev/null
++++ b/tsfront/testdata/objlit/empty_type/input.ts
+@@ -0,0 +1,4 @@
++export function f(p: {}): number {
++  return 1;
++}
++export const v = f({});
+diff --git a/tsfront/testdata/objlit/empty_type/tsconfig.json b/tsfront/testdata/objlit/empty_type/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/empty_type/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/empty_union/input.ts b/tsfront/testdata/objlit/empty_union/input.ts
+new file mode 100644
+index 0000000..66b686f
+--- /dev/null
++++ b/tsfront/testdata/objlit/empty_union/input.ts
+@@ -0,0 +1,4 @@
++export function f(p: { a?: number } | { b?: string }): number {
++  return 1;
++}
++export const v = f({});
+diff --git a/tsfront/testdata/objlit/empty_union/tsconfig.json b/tsfront/testdata/objlit/empty_union/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/empty_union/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/nested/input.ts b/tsfront/testdata/objlit/nested/input.ts
+new file mode 100644
+index 0000000..b6c41dd
+--- /dev/null
++++ b/tsfront/testdata/objlit/nested/input.ts
+@@ -0,0 +1,4 @@
++export function deep(p: { head: number; tail: { value: string; next: { value: number } } }): number {
++  return p.tail.next.value;
++}
++export const v = deep({ head: 1, tail: { value: "s", next: { value: 2 } } });
+diff --git a/tsfront/testdata/objlit/nested/tsconfig.json b/tsfront/testdata/objlit/nested/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/nested/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/object_root/input.ts b/tsfront/testdata/objlit/object_root/input.ts
+new file mode 100644
+index 0000000..5ad20cf
+--- /dev/null
++++ b/tsfront/testdata/objlit/object_root/input.ts
+@@ -0,0 +1,4 @@
++export function f(p: object): number {
++  return 1;
++}
++export const v = f({});
+diff --git a/tsfront/testdata/objlit/object_root/tsconfig.json b/tsfront/testdata/objlit/object_root/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/object_root/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/optional/input.ts b/tsfront/testdata/objlit/optional/input.ts
+new file mode 100644
+index 0000000..169f728
+--- /dev/null
++++ b/tsfront/testdata/objlit/optional/input.ts
+@@ -0,0 +1,5 @@
++export function f(p: { a: number; b?: string; readonly c?: number }): number {
++  return p.b ? p.a : 0;
++}
++export const v = f({ a: 1 });
++export const w = f({ a: 2, b: "x", c: 3 });
+diff --git a/tsfront/testdata/objlit/optional/tsconfig.json b/tsfront/testdata/objlit/optional/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/optional/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/order/input.ts b/tsfront/testdata/objlit/order/input.ts
+new file mode 100644
+index 0000000..da48b6f
+--- /dev/null
++++ b/tsfront/testdata/objlit/order/input.ts
+@@ -0,0 +1,7 @@
++export function f(p: { a: number; b: number }): number {
++  return p.a + p.b;
++}
++export function g(p: { b: number; a: number }): number {
++  return p.a + p.b;
++}
++export const v = f({ a: 1, b: 2 }) + g({ b: 3, a: 4 });
+diff --git a/tsfront/testdata/objlit/order/tsconfig.json b/tsfront/testdata/objlit/order/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/order/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/readonly_view/input.ts b/tsfront/testdata/objlit/readonly_view/input.ts
+new file mode 100644
+index 0000000..9106576
+--- /dev/null
++++ b/tsfront/testdata/objlit/readonly_view/input.ts
+@@ -0,0 +1,7 @@
++export function f(p: { readonly a: number; readonly b: string }): number {
++  return p.a;
++}
++export function g(p: { a: number; b: string }): number {
++  return p.a;
++}
++export const v = f({ a: 1, b: "s" }) + g({ b: "t", a: 2 });
+diff --git a/tsfront/testdata/objlit/readonly_view/tsconfig.json b/tsfront/testdata/objlit/readonly_view/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/readonly_view/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/record/input.ts b/tsfront/testdata/objlit/record/input.ts
+new file mode 100644
+index 0000000..cd7c9c2
+--- /dev/null
++++ b/tsfront/testdata/objlit/record/input.ts
+@@ -0,0 +1,4 @@
++export function f(r: { [k: string]: number }): number {
++  return r["a"] ?? 0;
++}
++export const v = f({ a: 1, b: 2 });
+diff --git a/tsfront/testdata/objlit/record/tsconfig.json b/tsfront/testdata/objlit/record/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/record/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file
+diff --git a/tsfront/testdata/objlit/spread/input.ts b/tsfront/testdata/objlit/spread/input.ts
+new file mode 100644
+index 0000000..a7cd048
+--- /dev/null
++++ b/tsfront/testdata/objlit/spread/input.ts
+@@ -0,0 +1,5 @@
++export function f(p: { a: number; b: number }): number {
++  return p.a + p.b;
++}
++const base = { a: 1, b: 2 };
++export const v = f({ ...base, a: 3 });
+diff --git a/tsfront/testdata/objlit/spread/tsconfig.json b/tsfront/testdata/objlit/spread/tsconfig.json
+new file mode 100644
+index 0000000..cc377ff
+--- /dev/null
++++ b/tsfront/testdata/objlit/spread/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions": {"target": "es2020", "strictNullChecks": true, "strictPropertyInitialization": false, "noEmit": true}, "files": ["input.ts"]}
+\ No newline at end of file

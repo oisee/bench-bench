@@ -1,0 +1,458 @@
+diff --git a/.github/workflows/gogen.yml b/.github/workflows/gogen.yml
+index a433ff6..a729761 100644
+--- a/.github/workflows/gogen.yml
++++ b/.github/workflows/gogen.yml
+@@ -105,8 +105,8 @@ jobs:
+       - name: Go vet and tests
+         working-directory: tools/gogen/go
+         run: |
+-          go vet ./abap/ ./termgui/ ./filepick/ ./amc/ ./session/... ./enq/ ./sandbox/ ./objstore/ ./osdbind/
+-          go test ./xbuf/... ./bytesection/... ./abap/... ./intpower/... ./termgui/... ./filepick/... ./session/... ./sandbox/... ./objstore/... ./osdbind/...
++          go vet ./abap/ ./nodeutf8/ ./termgui/ ./filepick/ ./amc/ ./session/... ./enq/ ./sandbox/ ./objstore/ ./osdbind/
++          go test ./xbuf/... ./bytesection/... ./abap/... ./nodeutf8/... ./intpower/... ./termgui/... ./filepick/... ./session/... ./sandbox/... ./objstore/... ./osdbind/...
+           # the sandbox builds for the browser too (nofollow_other.go)
+           GOOS=js GOARCH=wasm go build ./sandbox/ ./objstore/
+           # ABAP's process-global string memos, the AMC broker and the lock
+diff --git a/tools/gogen/README.md b/tools/gogen/README.md
+index 3b80057..c53bfa9 100644
+--- a/tools/gogen/README.md
++++ b/tools/gogen/README.md
+@@ -789,7 +789,12 @@ component, a row appended after `CLEAR`, `CLASS-DATA`, an instance
+ attribute, a `RETURNING` never set and a component `VALUE #( )` leaves out,
+ so `zero()` of a structure now sets those components and attributes and
+ results start there too. All measured on A4H (`ZCL_GOGEN_T_BYTECAT`,
+-`ZCL_GOGEN_T_B64`, `ZCL_GOGEN_T_XINIT`).
++`ZCL_GOGEN_T_B64`, `ZCL_GOGEN_T_XINIT`). The text pair of the base64 host
++functions is Node's answer, not an A4H measurement: `decode_base64`
++decodes the way `Buffer.from(s, "base64")` does (both alphabets, a stray
++byte skipped, a `=` ending the input, the last group cut) and reads the
++bytes as Node text (the WHATWG UTF-8 decode, one U+FFFD per malformed
++subpart, in `go/nodeutf8`), pinned by `ZCL_GOGEN_T_B64DEC`.
+ 
+ Generated `CLASS-DATA` and `class_constructor` flags live in lazily allocated class
+ slots in `abap.Statics`, selected by `Session.Statics`. A nil pointer lazily creates
+diff --git a/tools/gogen/frontend.mjs b/tools/gogen/frontend.mjs
+index ba3b7bf..653f02a 100644
+--- a/tools/gogen/frontend.mjs
++++ b/tools/gogen/frontend.mjs
+@@ -701,7 +701,8 @@ const NATIVE = new Map([
+   ["CL_ABAP_UNIT_ASSERT:LCL_DUMP=>DUMP_STRUCTURE", "abap.UnitDumpStructure"],
+   // bytes as base64, RFC 4648 with padding (A4H 2026-09-24, ZCL_GOGEN_T_B64);
+   // the LSD channel sends the show this way (ultra/packs). Invalid base64
+-  // behavior on a system has not been measured.
++  // behavior on a system has not been measured; DECODE_X_BASE64 decodes the
++  // way Buffer.from(s, "base64") does (go/abap/conv.go), pinned on Node
+   ["CL_HTTP_UTILITY=>ENCODE_X_BASE64", "abap.EncodeXBase64"],
+   ["CL_HTTP_UTILITY=>DECODE_X_BASE64", "abap.DecodeXBase64"],
+   ["ZCL_OAO_RFC_DESTINATION=>REGISTER_LOCAL", "abap.RegisterLocalDestination"],
+@@ -734,6 +735,10 @@ const NATIVE = new Map([
+   ["CL_ABAP_GZIP=>COMPRESS_BINARY", {fn: "abap.DeflateRaw", args: ["RAW_IN:xstring", "&GZIP_OUT:xstring", "&GZIP_OUT_LEN:i"]}],
+   ["CL_ABAP_GZIP=>DECOMPRESS_BINARY", {fn: "abap.InflateRaw", args: ["GZIP_IN:xstring", "&RAW_OUT:xstring", "&RAW_OUT_LEN:i"]}],
+   ["CL_HTTP_UTILITY=>IF_HTTP_UTILITY~ENCODE_BASE64", {fn: "abap.EncodeBase64", args: ["UNENCODED:string"]}],
++  // and back: Buffer.from(encoded, "base64") as raw bytes (both alphabets,
++  // a stray byte skipped, a '=' ending the input, the last group cut) read
++  // as Node text (go/nodeutf8 gives the U+FFFD rule); ZCL_GOGEN_T_B64DEC
++  ["CL_HTTP_UTILITY=>IF_HTTP_UTILITY~DECODE_BASE64", {fn: "abap.DecodeBase64", args: ["ENCODED:string"]}],
+   // Native application host: the browser implementation of these classic
+   // frontend services is intentionally inert. In a compiled command the
+   // frontend is the local machine, so files and directories map to the OS.
+diff --git a/tools/gogen/go/README.md b/tools/gogen/go/README.md
+index ddff057..ba441ef 100644
+--- a/tools/gogen/go/README.md
++++ b/tools/gogen/go/README.md
+@@ -16,6 +16,8 @@
+ 
+ `nodehdr/` implements Node-compatible duplicate-header joining for ICF and HTTP clients.
+ 
++`nodeutf8/` interprets raw bytes as Node's UTF-8 text: the WHATWG decode with one U+FFFD per malformed subpart, used by `cl_http_utility=>decode_base64`.
++
+ `sxmlscan/` scans XML byte boundaries and UTF-8 text.
+ 
+ Go package tests sit beside their implementations as `*_test.go` files. The generated code and parity workflow are described in [gogen's README](../README.md).
+diff --git a/tools/gogen/go/abap/b64decode_test.go b/tools/gogen/go/abap/b64decode_test.go
+index c690cca..399e487 100644
+--- a/tools/gogen/go/abap/b64decode_test.go
++++ b/tools/gogen/go/abap/b64decode_test.go
+@@ -19,3 +19,30 @@ func TestDecodeXBase64(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// The wants are what Buffer.from(encoded, "base64").toString() answers on
++// Node 22 (probed 2026-12-23): padded and unpadded the same, both
++// alphabets, '=' ending the input, a stray byte skipped, and the decoded
++// bytes read as Node text (the U+FFFD rule is nodeutf8's, tested there).
++func TestDecodeBase64(t *testing.T) {
++	for _, tc := range []struct{ name, encoded, want string }{
++		{"padded", "aGVsbG8=", "hello"},
++		{"unpadded", "aGVsbG8", "hello"},
++		{"standard alphabet", "+//w", "\ufffd\ufffd\ufffd"},
++		{"url-safe alphabet", "-__w", "\ufffd\ufffd\ufffd"},
++		{"URL-safe in an ASCII tail", "w78_", "ÿ?"},
++		{"both alphabets in one string", "-_8/", "\ufffd\ufffd?"},
++		{"multibyte", "YcOk4oKs", "aä€"},
++		{"stops at padding", "aGV=sbG8", "he"},
++		{"stray bytes skipped", "aGVsb G8=", "hello"},
++		{"truncated sequence", "4oI=", "\ufffd"},
++		{"invalid continuation", "4oJM", "\ufffdL"},
++		{"valid around broken", "Yf9i", "a\ufffdb"},
++		{"supplementary", "8JCAgA==", "\U00010000"},
++		{"empty", "", ""},
++	} {
++		if got := DecodeBase64(&Session{}, tc.encoded); got != tc.want {
++			t.Errorf("%s: DecodeBase64(%q) = %q, want %q", tc.name, tc.encoded, got, tc.want)
++		}
++	}
++}
+diff --git a/tools/gogen/go/abap/conv.go b/tools/gogen/go/abap/conv.go
+index 17c7e05..7769df1 100644
+--- a/tools/gogen/go/abap/conv.go
++++ b/tools/gogen/go/abap/conv.go
+@@ -708,28 +708,46 @@ func EncodeXBase64(s *Session, unencoded string) string {
+ // as raw bytes in the Go runtime, so the decoded bytes can be returned as a
+ // string without the hex conversion used by the Node transpiler runtime.
+ func DecodeXBase64(s *Session, encoded string) string {
+-	// Buffer.from(s, "base64") accepts both alphabets, ignores non-alphabet
+-	// bytes, stops at padding, and decodes the final unpadded group.
+-	clean := make([]byte, 0, len(encoded))
+-	for i := 0; i < len(encoded); i++ {
+-		c := encoded[i]
++	return nodeBase64(encoded)
++}
++
++// nodeBase64 decodes like Buffer.from(s, "base64"): both alphabets (the
++// URL-safe '-' and '_' stand for 62 and 63), every byte outside them
++// skipped, a '=' ending the input, and the final unpadded group cut to
++// whole bytes with the leftover 6 bits dropped.
++func nodeBase64(s string) string {
++	out := make([]byte, 0, (len(s)+3)/4*3)
++	acc := uint32(0)
++	bits := uint(0)
++	for i := 0; i < len(s); i++ {
++		c := s[i]
+ 		if c == '=' {
+ 			break
+ 		}
++		var v uint32
+ 		switch {
+-		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+' || c == '/':
+-			clean = append(clean, c)
+-		case c == '-':
+-			clean = append(clean, '+')
+-		case c == '_':
+-			clean = append(clean, '/')
++		case c >= 'A' && c <= 'Z':
++			v = uint32(c - 'A')
++		case c >= 'a' && c <= 'z':
++			v = uint32(c-'a') + 26
++		case c >= '0' && c <= '9':
++			v = uint32(c-'0') + 52
++		case c == '+' || c == '-':
++			v = 62
++		case c == '/' || c == '_':
++			v = 63
++		default:
++			continue
++		}
++		acc = acc<<6 | v
++		bits += 6
++		if bits >= 8 {
++			out = append(out, byte(acc>>(bits-8)))
++			bits -= 8
++			acc &= (1 << bits) - 1
+ 		}
+ 	}
+-	if len(clean)%4 == 1 {
+-		clean = clean[:len(clean)-1]
+-	}
+-	b, _ := base64.RawStdEncoding.DecodeString(string(clean))
+-	return string(b)
++	return string(out)
+ }
+ 
+ // CP is the pattern match, measured on A4H (2026-09-23): * is any run, + any
+diff --git a/tools/gogen/go/abap/http_utility.go b/tools/gogen/go/abap/http_utility.go
+index 719b1a7..2febf0c 100644
+--- a/tools/gogen/go/abap/http_utility.go
++++ b/tools/gogen/go/abap/http_utility.go
+@@ -1,5 +1,7 @@
+ package abap
+ 
++import "osg/gogen/nodeutf8"
++
+ // EncodeBase64 is cl_http_utility=>encode_base64: Buffer.from(text), its
+ // UTF-8 bytes, as base64 (open-abap-core's kernel lines; authenticate's
+ // Basic header). A system converts the text in its own code page first;
+@@ -7,3 +9,11 @@ package abap
+ func EncodeBase64(s *Session, unencoded string) string {
+ 	return EncodeXBase64(s, unencoded)
+ }
++
++// DecodeBase64 is cl_http_utility=>decode_base64: Buffer.from(encoded,
++// "base64") as raw bytes and their Node text (the open-abap-core kernel
++// line is Buffer.from(encoded).toString()); nodeutf8 gives the U+FFFD
++// replacements for bytes that are not UTF-8.
++func DecodeBase64(s *Session, encoded string) string {
++	return nodeutf8.Decode(nodeBase64(encoded))
++}
+diff --git a/tools/gogen/go/nodeutf8/README.md b/tools/gogen/go/nodeutf8/README.md
+new file mode 100644
+index 0000000..9b5f042
+--- /dev/null
++++ b/tools/gogen/go/nodeutf8/README.md
+@@ -0,0 +1,14 @@
++# nodeutf8
++
++Node's text interpretation of raw bytes: the WHATWG UTF-8 decode used by
++`Buffer.toString("utf8")`.
++`Decode(b)` reads `b` as bytes and answers the text.
++One U+FFFD per malformed subpart: a lead byte that starts no sequence
++(0x80..0xC1, 0xF5..0xFF, an overlong, a surrogate, past U+10FFFF) replaces
++alone; an invalid continuation replaces the lead with its valid
++continuations and re-reads the breaking byte; a sequence cut at the end of
++the input replaces once, not per byte.
++Valid text around broken bytes survives, and a valid U+FFFD (EF BF BD)
++stays one character.
++Go's `utf8.DecodeRune` replaces per byte (size 1), so the sequences are
++walked here.
+diff --git a/tools/gogen/go/nodeutf8/decode.go b/tools/gogen/go/nodeutf8/decode.go
+new file mode 100644
+index 0000000..6039bfb
+--- /dev/null
++++ b/tools/gogen/go/nodeutf8/decode.go
+@@ -0,0 +1,91 @@
++// Package nodeutf8 interprets a string of raw bytes the way Node's
++// Buffer.toString("utf8") does: the WHATWG UTF-8 decode, one U+FFFD for
++// every malformed subpart and none for a valid sequence. Valid text around
++// broken bytes survives; a U+FFFD that is in the input (EF BF BD) is one
++// character, not two.
++package nodeutf8
++
++import (
++	"strings"
++	"unicode/utf8"
++)
++
++const replacement = "\ufffd"
++
++// Decode is Node's text interpretation of b's bytes. Node follows the
++// WHATWG decoder and its maximal-subpart rule, which Go's utf8.DecodeRune
++// does not (it answers (RuneError, 1) for a whole broken sequence, replacing
++// every byte of E2 82 4C, where Node answers one U+FFFD and the L), so the
++// sequences are walked here.
++func Decode(b string) string {
++	ascii := true
++	for i := 0; i < len(b); i++ {
++		if b[i] >= utf8.RuneSelf {
++			ascii = false
++			break
++		}
++	}
++	if ascii {
++		return b
++	}
++	var out strings.Builder
++	out.Grow(len(b))
++	for i := 0; i < len(b); {
++		c := b[i]
++		switch {
++		case c < utf8.RuneSelf:
++			out.WriteByte(c)
++			i++
++		// the lead byte carries the sequence's length and the range of
++		// its first continuation: C0 and C1 (overlong), ED A0.. (a
++		// surrogate), F0 80.. and F4 90.. (past the ranges) fall to the
++		// default as leads that start no sequence
++		case c >= 0xC2 && c <= 0xDF:
++			i = seq(&out, b, i, 1, 0x80, 0xBF, 0x80, 0xBF)
++		case c == 0xE0:
++			i = seq(&out, b, i, 2, 0xA0, 0xBF, 0x80, 0xBF)
++		case c >= 0xE1 && c <= 0xEC, c >= 0xEE && c <= 0xEF:
++			i = seq(&out, b, i, 2, 0x80, 0xBF, 0x80, 0xBF)
++		case c == 0xED:
++			i = seq(&out, b, i, 2, 0x80, 0x9F, 0x80, 0xBF)
++		case c == 0xF0:
++			i = seq(&out, b, i, 3, 0x90, 0xBF, 0x80, 0xBF)
++		case c >= 0xF1 && c <= 0xF3:
++			i = seq(&out, b, i, 3, 0x80, 0xBF, 0x80, 0xBF)
++		case c == 0xF4:
++			i = seq(&out, b, i, 3, 0x80, 0x8F, 0x80, 0xBF)
++		default: // 0x80..0xC1 and 0xF5..0xFF: no sequence starts here
++			out.WriteString(replacement)
++			i++
++		}
++	}
++	return out.String()
++}
++
++// seq walks a lead at i with n continuation bytes, the first in [lo1,hi1],
++// the second in [lo2,hi2], the rest 0x80..0xBF, and copies the bytes when
++// every one of them takes its part. A continuation outside its range is the
++// end of the maximal subpart: one U+FFFD for the bytes the sequence took
++// and re-read at the byte that broke it (an overlong lead replaces its
++// lead alone); a sequence the input cuts replaces what it took, once.
++// seq answers the index the next step starts at.
++func seq(out *strings.Builder, b string, i, n int, lo1, hi1, lo2, hi2 byte) int {
++	for k := 1; k <= n; k++ {
++		if i+k >= len(b) {
++			out.WriteString(replacement)
++			return len(b)
++		}
++		lo, hi := byte(0x80), byte(0xBF)
++		if k == 1 {
++			lo, hi = lo1, hi1
++		} else if k == 2 {
++			lo, hi = lo2, hi2
++		}
++		if c := b[i+k]; c < lo || c > hi {
++			out.WriteString(replacement)
++			return i + k
++		}
++	}
++	out.WriteString(b[i : i+n+1])
++	return i + n + 1
++}
+diff --git a/tools/gogen/go/nodeutf8/decode_test.go b/tools/gogen/go/nodeutf8/decode_test.go
+new file mode 100644
+index 0000000..64fa8c6
+--- /dev/null
++++ b/tools/gogen/go/nodeutf8/decode_test.go
+@@ -0,0 +1,62 @@
++package nodeutf8
++
++import (
++	"testing"
++	"unicode/utf8"
++)
++
++// The wants are what Buffer.from(bytes).toString() answers on Node 22
++// (probed 2026-12-23): the WHATWG UTF-8 decode, one U+FFFD per subpart.
++func TestDecode(t *testing.T) {
++	for _, tc := range []struct{ name, in, want string }{
++		{"empty", "", ""},
++		{"ascii", "hello", "hello"},
++		{"multibyte", "aä€", "aä€"},
++		{"supplementary", "\U00010000", "\U00010000"},
++		// bytes that are no lead: one replacement each
++		{"lone FF", "\xff", "\ufffd"},
++		{"FF FE", "\xff\xfe", "\ufffd\ufffd"},
++		{"FB FF BF", "\xfb\xff\xbf", "\ufffd\ufffd\ufffd"},
++		{"F5", "\xf5", "\ufffd"},
++		// a sequence cut at the end of the input: one replacement
++		{"C3 cut", "\xc3", "\ufffd"},
++		{"E2 82 cut", "\xe2\x82", "\ufffd"},
++		// an invalid continuation: the lead and its valid continuations
++		// are replaced, the breaking byte is re-read
++		{"E2 82 4C", "\xe2\x82\x4c", "\ufffdL"},
++		{"C2 41", "\xc2\x41", "\ufffdA"},
++		{"E2 28 80", "\xe2\x28\x80", "\ufffd(\ufffd"},
++		{"E2 82 28", "\xe2\x82\x28", "\ufffd("},
++		// overlong forms, surrogates and code points past U+10FFFF: the
++		// lead is invalid, every byte of the attempt replaces
++		{"surrogate", "\xed\xa0\x80\x41", "\ufffd\ufffd\ufffdA"},
++		{"overlong 4", "\xf0\x80\x80\x80", "\ufffd\ufffd\ufffd\ufffd"},
++		{"overlong 3", "\xe0\x80\x80", "\ufffd\ufffd\ufffd"},
++		{"past 10FFFF", "\xf4\x90\x80\x80", "\ufffd\ufffd\ufffd\ufffd"},
++		{"C0 80", "\xc0\x80", "\ufffd\ufffd"},
++		{"C1 BF", "\xc1\xbf", "\ufffd\ufffd"},
++		// a boundary form of a lead is valid
++		{"F0 90 80 80", "\xf0\x90\x80\x80", "\U00010000"},
++		{"E0 A0 80", "\xe0\xa0\x80", "ࠀ"},
++		// valid text around malformed bytes is preserved
++		{"cut then valid", "\xe2\x82\xe2\x82\xac", "\ufffd€"},
++		{"valid U+FFFD", "\xef\xbf\xbd", "\ufffd"},
++		{"a FF b", "a\xffb", "a\ufffdb"},
++	} {
++		if got := Decode(tc.in); got != tc.want {
++			t.Errorf("%s: Decode(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
++		}
++	}
++}
++
++func TestDecodeRoundTrip(t *testing.T) {
++	// any valid UTF-8 decodes to itself
++	for _, s := range []string{"", "plain", "aä€𐀀", "\ufffd", "a\ufffdb"} {
++		if !utf8.ValidString(s) {
++			t.Fatalf("want fixture: %q is not valid UTF-8", s)
++		}
++		if got := Decode(s); got != s {
++			t.Errorf("Decode(%q) = %q", s, got)
++		}
++	}
++}
+diff --git a/tools/gogen/semantics.mjs b/tools/gogen/semantics.mjs
+index 2726ba6..aaf05a4 100644
+--- a/tools/gogen/semantics.mjs
++++ b/tools/gogen/semantics.mjs
+@@ -273,6 +273,16 @@ const EXPECT = {
+   // stays initial; tables compare row by row in order, c without blanks
+   ZCL_GOGEN_T_CORR: "[ab/0007/][abcdef/1234/] empty:0 copy:eq changed:ne shorter:ne reversed:ne blanks:eq wide:ne",
+   ZCL_GOGEN_T_B64: {Go: "b1:/w== b2://4= b3:+/+/ b0:[]", JS: "ERROR NOT_COMPILED in abap.EncodeXBase64: a host function of the Go runtime"},
++  // cl_http_utility=>decode_base64: the bytes of Buffer.from(encoded,
++  // "base64") (both alphabets, a stray byte skipped, a '=' ends the input,
++  // the last group cut to bytes) read as Node text: the WHATWG UTF-8 decode,
++  // one U+FFFD for each malformed subpart (go/nodeutf8). Not an A4H value:
++  // what the open-abap-core kernel line Buffer.from(...).toString() answers,
++  // Node 22 probed 2026-12-23. strlen is UTF-16 units, so the code point
++  // beyond the BMP counts 2. A host function of the Go runtime: the JS
++  // emitter refuses
++  ZCL_GOGEN_T_B64DEC: {Go: "p:[hello]5 u:[hello]5 s:[\ufffd\ufffd\ufffd]3 a:[\ufffd\ufffd\ufffd]3 y:[\u00ff]1 m:[a\u00e4\u20ac]3 x:[he]2 e:[hello]5 t:[\ufffd]1 b:[\ufffdL]2 r:[a\ufffdb]3 k:[\ufffdA]2 d:[\ufffd\ufffd\ufffd]3 o:[\ufffd\ufffd\ufffd\ufffd]4 h:[\u{10000}]2 z:[]0",
++    JS: "ERROR NOT_COMPILED in abap.DecodeBase64: a host function of the Go runtime"},
+   // SHIFT s RIGHT DELETING TRAILING mask on a string: the length stays, the
+   // masked tail goes and blanks come in on the left; a blank stops it
+   // (A4H 2026-09-23, $batch parts end their body this way)
+diff --git a/tools/gogen/testdata/zcl_gogen_t_b64dec.clas.abap b/tools/gogen/testdata/zcl_gogen_t_b64dec.clas.abap
+new file mode 100644
+index 0000000..b69ee44
+--- /dev/null
++++ b/tools/gogen/testdata/zcl_gogen_t_b64dec.clas.abap
+@@ -0,0 +1,49 @@
++CLASS zcl_gogen_t_b64dec DEFINITION PUBLIC FINAL CREATE PUBLIC.
++  PUBLIC SECTION.
++    CLASS-METHODS run RETURNING VALUE(rv) TYPE string.
++ENDCLASS.
++
++CLASS zcl_gogen_t_b64dec IMPLEMENTATION.
++  METHOD run.
++    DATA lv TYPE string.
++    " padded and unpadded give the same text
++    lv = cl_http_utility=>decode_base64( 'aGVsbG8=' ).
++    rv = |p:[{ lv }]{ strlen( lv ) }|.
++    lv = cl_http_utility=>decode_base64( 'aGVsbG8' ).
++    rv = |{ rv } u:[{ lv }]{ strlen( lv ) }|.
++    " the two alphabets: the standard one and the URL-safe one decode alike
++    lv = cl_http_utility=>decode_base64( '+//w' ).
++    rv = |{ rv } s:[{ lv }]{ strlen( lv ) }|.
++    lv = cl_http_utility=>decode_base64( '-__w' ).
++    rv = |{ rv } a:[{ lv }]{ strlen( lv ) }|.
++    " a valid multibyte character; strlen counts the characters, not bytes
++    lv = cl_http_utility=>decode_base64( 'w78=' ).
++    rv = |{ rv } y:[{ lv }]{ strlen( lv ) }|.
++    lv = cl_http_utility=>decode_base64( 'YcOk4oKs' ).
++    rv = |{ rv } m:[{ lv }]{ strlen( lv ) }|.
++    " a '=' ends the input, a stray byte in the middle is skipped
++    lv = cl_http_utility=>decode_base64( 'aGV=sbG8' ).
++    rv = |{ rv } x:[{ lv }]{ strlen( lv ) }|.
++    lv = cl_http_utility=>decode_base64( 'aGVsb G8=' ).
++    rv = |{ rv } e:[{ lv }]{ strlen( lv ) }|.
++    " malformed UTF-8: a sequence cut at the end, an invalid continuation,
++    " a surrogate, an overlong four-byte form; valid text around them stays
++    lv = cl_http_utility=>decode_base64( '4oI=' ).
++    rv = |{ rv } t:[{ lv }]{ strlen( lv ) }|.
++    lv = cl_http_utility=>decode_base64( '4oJM' ).
++    rv = |{ rv } b:[{ lv }]{ strlen( lv ) }|.
++    lv = cl_http_utility=>decode_base64( 'Yf9i' ).
++    rv = |{ rv } r:[{ lv }]{ strlen( lv ) }|.
++    lv = cl_http_utility=>decode_base64( 'wkE=' ).
++    rv = |{ rv } k:[{ lv }]{ strlen( lv ) }|.
++    lv = cl_http_utility=>decode_base64( '7aCA' ).
++    rv = |{ rv } d:[{ lv }]{ strlen( lv ) }|.
++    lv = cl_http_utility=>decode_base64( '8ICAgA==' ).
++    rv = |{ rv } o:[{ lv }]{ strlen( lv ) }|.
++    " a code point beyond the BMP: two UTF-16 units, as ABAP's strlen counts
++    lv = cl_http_utility=>decode_base64( '8JCAgA==' ).
++    rv = |{ rv } h:[{ lv }]{ strlen( lv ) }|.
++    lv = cl_http_utility=>decode_base64( '' ).
++    rv = |{ rv } z:[{ lv }]{ strlen( lv ) }|.
++  ENDMETHOD.
++ENDCLASS.

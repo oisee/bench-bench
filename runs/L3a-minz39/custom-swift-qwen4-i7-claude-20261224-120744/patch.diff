@@ -1,0 +1,745 @@
+diff --git a/minzc/go.mod b/minzc/go.mod
+index 1fa996c..b8ba806 100644
+--- a/minzc/go.mod
++++ b/minzc/go.mod
+@@ -6,45 +6,45 @@ toolchain go1.24.3
+ 
+ require (
+ 	github.com/alecthomas/participle/v2 v2.1.4
++	github.com/cjbearman/sim6502 v0.0.1
++	github.com/ebitengine/oto/v3 v3.4.0
++	github.com/hajimehoshi/ebiten/v2 v2.9.8
++	github.com/remogatto/z80 v0.0.0-20130613161616-82656d11c96b
+ 	github.com/spf13/cobra v1.8.0
++	github.com/spf13/pflag v1.0.5
++	github.com/tetratelabs/wazero v1.11.0
+ 	github.com/yuin/gopher-lua v1.1.0
++	golang.org/x/term v0.34.0
++	modernc.org/mathutil v1.7.1
++	modernc.org/opt v0.1.4
++	modernc.org/sortutil v1.2.1
++	modernc.org/sqlite v1.46.1
++	modernc.org/strutil v1.2.1
++	modernc.org/token v1.1.0
+ )
+ 
+ require (
+ 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
+-	github.com/cjbearman/sim6502 v0.0.1 // indirect
+ 	github.com/codesqueak/z80 v1.1.0 // indirect
+ 	github.com/davecgh/go-spew v1.1.1 // indirect
+ 	github.com/dustin/go-humanize v1.0.1 // indirect
+ 	github.com/ebitengine/gomobile v0.0.0-20250923094054-ea854a63cce1 // indirect
+ 	github.com/ebitengine/hideconsole v1.0.0 // indirect
+-	github.com/ebitengine/oto/v3 v3.4.0 // indirect
+ 	github.com/ebitengine/purego v0.9.0 // indirect
+ 	github.com/google/uuid v1.6.0 // indirect
+-	github.com/hajimehoshi/ebiten/v2 v2.9.8 // indirect
+ 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+ 	github.com/jezek/xgb v1.1.1 // indirect
+ 	github.com/mattn/go-isatty v0.0.20 // indirect
+ 	github.com/ncruces/go-strftime v1.0.0 // indirect
+ 	github.com/pmezard/go-difflib v1.0.0 // indirect
+-	github.com/remogatto/z80 v0.0.0-20130613161616-82656d11c96b // indirect
+ 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
+ 	github.com/smacker/go-tree-sitter v0.0.0-20240827094217-dd81d9e9be82 // indirect
+-	github.com/spf13/pflag v1.0.5 // indirect
+ 	github.com/stretchr/testify v1.9.0 // indirect
+-	github.com/tetratelabs/wazero v1.11.0 // indirect
+ 	golang.org/x/exp v0.0.0-20251023183803-a4bb9ffd2546 // indirect
+ 	golang.org/x/sync v0.17.0 // indirect
+ 	golang.org/x/sys v0.38.0 // indirect
+-	golang.org/x/term v0.34.0 // indirect
+ 	gopkg.in/yaml.v3 v3.0.1 // indirect
+ 	modernc.org/cc/v4 v4.27.1 // indirect
+ 	modernc.org/libc v1.67.6 // indirect
+-	modernc.org/mathutil v1.7.1 // indirect
+ 	modernc.org/memory v1.11.0 // indirect
+-	modernc.org/opt v0.1.4 // indirect
+-	modernc.org/sortutil v1.2.1 // indirect
+-	modernc.org/sqlite v1.46.1 // indirect
+-	modernc.org/strutil v1.2.1 // indirect
+-	modernc.org/token v1.1.0 // indirect
+ )
+diff --git a/minzc/pkg/hir/lower.go b/minzc/pkg/hir/lower.go
+index 6f9ca55..7d56d86 100644
+--- a/minzc/pkg/hir/lower.go
++++ b/minzc/pkg/hir/lower.go
+@@ -1926,12 +1926,71 @@ func (l *lowerer) lowerCondExpr(ex *CondExpr) mir2.Reg {
+ 	return result
+ }
+ 
++// lowerLogical lowers a short-circuit && / || expression to branch-based MIR2.
++//
++// Both operators evaluate the right operand ONLY when the left operand does
++// not already determine the result (false for &&, true for ||), preserving
++// side effects of the right operand:
++//
++//	a && b:  condA = lowerCond(a);  BrIf(condA, rhs, false)
++//	          rhs:  condB = lowerCond(b);  BrIf(condB, true, false)
++//	a || b:  condA = lowerCond(a);  BrIf(condA, true, rhs)
++//	          rhs:  condB = lowerCond(b);  BrIf(condB, true, false)
++//	true:   Jmp(join, 1)          false: Jmp(join, 0)
++//
++// The join block carries the canonical 0/1 bool via a block parameter, so the
++// result is a materialised value — usable directly or re-conditioned through
++// lowerCond.  No flag register is ever passed as a block argument; branches
++// consume the pending flags directly (same pattern as lowerIf/lowerCondExpr).
++func (l *lowerer) lowerLogical(ex *BinExpr) mir2.Reg {
++	ty := ex.Ty
++	if ty == nil {
++		ty = mir2.TyBool
++	}
++	cls := classForExpr(ty)
++
++	trueLabel := l.fresh("logic_true")
++	falseLabel := l.fresh("logic_false")
++	rhsLabel := l.fresh("logic_rhs")
++	joinLabel := l.fresh("logic_join")
++
++	condA := l.lowerCond(ex.L)
++	if ex.Op == "&&" {
++		// Left false → result false without evaluating the right operand.
++		l.bld.BrIf(condA, rhsLabel, nil, falseLabel, nil)
++	} else {
++		// Left true → result true without evaluating the right operand.
++		l.bld.BrIf(condA, trueLabel, nil, rhsLabel, nil)
++	}
++
++	// Right operand: reached only when needed. Its truth decides the result.
++	l.bld.SwitchToNewBlock(rhsLabel)
++	condB := l.lowerCond(ex.R)
++	l.bld.BrIf(condB, trueLabel, nil, falseLabel, nil)
++
++	// The 0/1 constants are emitted in the same block as their Jmp so their
++	// live ranges stay block-local — long-lived consts here previously
++	// collided with post-alloc acc-save scratch registers in loop heads.
++	l.bld.SwitchToNewBlock(trueLabel)
++	one := l.bld.Const(1, ty, cls)
++	l.bld.Jmp(joinLabel, one)
++	l.bld.SwitchToNewBlock(falseLabel)
++	zero := l.bld.Const(0, ty, cls)
++	l.bld.Jmp(joinLabel, zero)
++
++	joinBlk := l.bld.SwitchToNewBlock(joinLabel)
++	return l.bld.BlockParam(joinBlk, ty, cls)
++}
++
+ // lowerBinExpr lowers a binary expression.
+ func (l *lowerer) lowerBinExpr(ex *BinExpr) mir2.Reg {
+ 	// Comparison operators → produce a flag (ClassFlag).
++	// Logical && / || → short-circuit branch lowering.
+ 	switch ex.Op {
+ 	case "==", "!=", "<", "<=", ">", ">=":
+ 		return l.lowerCond(ex)
++	case "&&", "||":
++		return l.lowerLogical(ex)
+ 	}
+ 
+ 	ty := ex.Ty
+@@ -1979,6 +2038,17 @@ func (l *lowerer) lowerBinExpr(ex *BinExpr) mir2.Reg {
+ 
+ // lowerUnaryExpr lowers a unary expression.
+ func (l *lowerer) lowerUnaryExpr(ex *UnaryExpr) mir2.Reg {
++	// !(comparison) → the inverted comparison directly (single Cmp).
++	// Going through lowerExpr would first materialise the comparison's flag
++	// register as a value (a second Cmp on a flag), and Z80 codegen
++	// materialises flags carry-only — wrong for Z-type conditions like eq/ne.
++	if ex.Op == "!" {
++		if bin, ok := ex.X.(*BinExpr); ok {
++			if inv, ok2 := invertCompareOp(bin.Op); ok2 {
++				return l.lowerCond(&BinExpr{Op: inv, L: bin.L, R: bin.R, Ty: mir2.TyBool})
++			}
++		}
++	}
+ 	xReg := l.lowerExpr(ex.X)
+ 	ty := ex.Ty
+ 	var cls mir2.RegClass
+@@ -2049,6 +2119,12 @@ func (l *lowerer) lowerCond(e Expr) mir2.Reg {
+ 		}
+ 		return l.bld.Cmp(cmp, lReg, rReg, mir2.ClassFlag, false)
+ 	}
++	if un, ok := e.(*UnaryExpr); ok && un.Op == "!" {
++		// `!x` as a condition: lowerUnaryExpr already yields the truth flag
++		// for `!x` (x == 0, or the inverted comparison). Wrapping it in
++		// another Cmp would read a flag register back as a value.
++		return l.lowerExpr(e)
++	}
+ fallback:
+ 	// Treat expr as a bool: cond != 0
+ 	r := l.lowerExpr(e)
+@@ -2056,6 +2132,26 @@ fallback:
+ 	return l.bld.Cmp(mir2.CmpNe, r, zero, mir2.ClassFlag, false)
+ }
+ 
++// invertCompareOp maps a comparison operator to its logical negation.
++// Returns false for non-comparison ops.
++func invertCompareOp(op string) (string, bool) {
++	switch op {
++	case "==":
++		return "!=", true
++	case "!=":
++		return "==", true
++	case "<":
++		return ">=", true
++	case "<=":
++		return ">", true
++	case ">":
++		return "<=", true
++	case ">=":
++		return "<", true
++	}
++	return "", false
++}
++
+ // ── Environment helpers ───────────────────────────────────────────────────────
+ 
+ func cloneMap(m map[string]mir2.Reg) map[string]mir2.Reg {
+diff --git a/minzc/pkg/mir2/z80codegen.go b/minzc/pkg/mir2/z80codegen.go
+index 1136a80..ec136cb 100644
+--- a/minzc/pkg/mir2/z80codegen.go
++++ b/minzc/pkg/mir2/z80codegen.go
+@@ -5764,6 +5764,19 @@ func (g *z80cg) findVregInA() Reg {
+ 			return cp.Reg
+ 		}
+ 	}
++	// A may hold a value that is not a param of this block but is still
++	// needed by the terminator — e.g. a loop-carried vreg restored to its
++	// canonical A location by the predecessor's genTerm and consumed by this
++	// block's TermCondRet Vals (short-circuit && / || inside a while
++	// condition). Without this scan, a CMP operand load would silently
++	// clobber the return value.
++	if t, ok := g.curBlock.Term.(*TermCondRet); ok {
++		for _, v := range t.Vals {
++			if v != NoReg && g.loc(v) == "A" {
++				return v
++			}
++		}
++	}
+ 	return NoReg
+ }
+ 
+diff --git a/minzc/pkg/nanz/logical_ops_test.go b/minzc/pkg/nanz/logical_ops_test.go
+new file mode 100644
+index 0000000..9d98969
+--- /dev/null
++++ b/minzc/pkg/nanz/logical_ops_test.go
+@@ -0,0 +1,295 @@
++package nanz_test
++
++// Tests for short-circuit boolean operators && and || in Nanz:
++// parsing, precedence vs bitwise/comparison operators, short-circuit
++// evaluation with side effects, and use as values/conditions.
++//
++// Asserts marked "via mir2" run on the MIR2 VM; "via z80" asserts compile
++// to Z80 assembly and execute on the emulator (both run automatically by
++// the pipeline when DefaultOptions is used).
++//
++// Note: functions returning `bool` directly are exercised via mir2 only —
++// materialising a comparison flag as a return value on Z80 is a separate,
++// pre-existing codegen limitation. Logical results used through control
++// flow (if/while/&&/||) are value-safe on both paths and get z80 asserts.
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/minz/minzc/pkg/nanz"
++	"github.com/minz/minzc/pkg/pipeline"
++)
++
++func compileLogical(t *testing.T, src string) {
++	t.Helper()
++	m, err := nanz.Parse(src, "logical")
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	if _, err := pipeline.CompileHIRSteps(m, pipeline.DefaultOptions()); err != nil {
++		t.Fatalf("compile: %v", err)
++	}
++}
++
++// TestLogicalPrecedenceDump checks the parse tree shape: || binds looser
++// than &&, && binds looser than comparisons, comparisons looser than |.
++func TestLogicalPrecedenceDump(t *testing.T) {
++	src := `
++fun prec(a: u8, b: u8, c: u8, d: u8) -> bool {
++    return a == 1 && b == 2 || c == 3 && d == 4
++}
++`
++	m, err := nanz.Parse(src, "prec")
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	dump := m.Dump()
++	// Expected: ((a==1 && b==2) || (c==3 && d==4)) — || at the root.
++	if !strings.Contains(dump, "||") || !strings.Contains(dump, "&&") {
++		t.Fatalf("dump missing logical ops:\n%s", dump)
++	}
++	// The || must appear after both && operands in the dump (root-last
++	// printing puts the top-level operator outermost).
++	iAnd1 := strings.Index(dump, "&&")
++	iOr := strings.Index(dump, "||")
++	if iOr < 0 || iAnd1 < 0 || iOr < iAnd1 {
++		t.Errorf("expected && operands grouped under ||:\n%s", dump)
++	}
++}
++
++// TestBitwiseOpsUnchanged checks that the bitwise operators keep their
++// pre-existing relative precedence (| loosest, then xor, then & — comparisons
++// bind tighter than all three in Nanz) and that &&/|| did not disturb them.
++func TestBitwiseOpsUnchanged(t *testing.T) {
++	compileLogical(t, `
++fun bitmix(a: u8, b: u8) -> u8 {
++    return (a & b) | (a xor b)
++}
++fun bitparen(a: u8) -> u8 {
++    if (a & 3) == 2 {
++        return 1
++    }
++    return 0
++}
++fun bitorder(a: u8) -> u8 {
++    // & binds tighter than |: 1 | (a & 3)
++    return 1 | (a & 3)
++}
++// bitmix is mir2-only: Z80 codegen has a pre-existing TODO for
++// "8-bit OR r, A → A with A as rhs" (emits a no-op OR A,A). Unrelated to
++// &&/||; individual &, |, xor each work on z80.
++assert bitmix(12, 10) == 14 via mir2
++assert bitparen(6) == 1 via mir2
++assert bitparen(5) == 0 via mir2
++assert bitparen(6) == 1 via z80
++assert bitparen(5) == 0 via z80
++assert bitorder(9) == 1 via mir2
++assert bitorder(9) == 1 via z80
++`)
++}
++
++// TestLogicalTruthTables covers the canonical boolean results of && and ||.
++func TestLogicalTruthTables(t *testing.T) {
++	compileLogical(t, `
++fun land(a: u8, b: u8) -> bool {
++    return a == 1 && b == 2
++}
++fun lor(a: u8, b: u8) -> bool {
++    return a == 1 || b == 2
++}
++assert land(1, 2) == true via mir2
++assert land(1, 3) == false via mir2
++assert land(0, 2) == false via mir2
++assert land(0, 0) == false via mir2
++assert lor(1, 3) == true via mir2
++assert lor(0, 2) == true via mir2
++assert lor(0, 3) == false via mir2
++assert lor(1, 2) == true via mir2
++`)
++}
++
++// TestLogicalShortCircuitAnd: the right operand of && must not run when the
++// left operand is false (side-effect counter stays 0).
++func TestLogicalShortCircuitAnd(t *testing.T) {
++	compileLogical(t, `
++global hits: u8 = 0
++fun bump() -> bool {
++    hits = hits + 1
++    return true
++}
++fun chk(a: bool) -> u8 {
++    if a && bump() {
++        return hits
++    }
++    return hits
++}
++assert chk(false) == 0 via mir2
++assert chk(true) == 1 via mir2
++assert chk(false) == 0 via z80
++assert chk(true) == 1 via z80
++`)
++}
++
++// TestLogicalShortCircuitOr: the right operand of || must not run when the
++// left operand is true.
++func TestLogicalShortCircuitOr(t *testing.T) {
++	compileLogical(t, `
++global hits: u8 = 0
++fun bump() -> bool {
++    hits = hits + 1
++    return true
++}
++fun chk(a: bool) -> u8 {
++    if !a || bump() {
++        return hits
++    }
++    return hits
++}
++assert chk(false) == 0 via mir2
++assert chk(true) == 1 via mir2
++assert chk(false) == 0 via z80
++assert chk(true) == 1 via z80
++`)
++}
++
++// TestLogicalNestedParenthesized: explicit parentheses override precedence;
++// results observed through control flow (value-safe on Z80 too).
++func TestLogicalNestedParenthesized(t *testing.T) {
++	compileLogical(t, `
++fun nested(a: u8, b: u8, c: u8) -> u8 {
++    if (a == 1 && b == 2) || (c == 3 && a == 1) {
++        return 42
++    }
++    return 0
++}
++assert nested(1, 2, 9) == 42 via mir2
++assert nested(1, 9, 3) == 42 via mir2
++assert nested(9, 9, 3) == 0 via mir2
++assert nested(1, 2, 9) == 42 via z80
++assert nested(9, 9, 3) == 0 via z80
++
++fun plain(a: u8, b: u8, c: u8) -> u8 {
++    if a == 1 && b == 2 || c == 3 && a == 1 {
++        return 7
++    }
++    return 0
++}
++assert plain(1, 2, 9) == 7 via mir2
++assert plain(1, 9, 3) == 7 via mir2
++assert plain(9, 9, 3) == 0 via mir2
++assert plain(1, 2, 9) == 7 via z80
++`)
++}
++
++// TestLogicalAsValueAndCondition: a logical expression stored in a bool
++// variable, then used as an if condition.
++func TestLogicalAsValueAndCondition(t *testing.T) {
++	compileLogical(t, `
++fun usevar(a: u8, b: u8) -> u8 {
++    let r: bool = a == 1 && b == 1
++    if r {
++        return 42
++    }
++    return 0
++}
++assert usevar(1, 1) == 42 via mir2
++assert usevar(1, 2) == 0 via mir2
++assert usevar(1, 1) == 42 via z80
++assert usevar(1, 2) == 0 via z80
++`)
++}
++
++// TestLogicalInWhile: logical conditions inside a while loop (with a
++// side-effecting function call on the right of &&).
++func TestLogicalInWhile(t *testing.T) {
++	compileLogical(t, `
++fun loopacc(n: u8) -> u8 {
++    let i: u8 = 0
++    let acc: u8 = 0
++    while i < n && acc < 100 {
++        acc = acc + 10
++        i = i + 1
++    }
++    return acc
++}
++assert loopacc(3) == 30 via mir2
++assert loopacc(20) == 100 via mir2
++assert loopacc(3) == 30 via z80
++assert loopacc(20) == 100 via z80
++`)
++}
++
++// TestNotInConditions covers `!` applied to plain values and to comparisons
++// inside if conditions (regression: previously the Z80 path mis-materialised
++// the double-Cmp flag chain).
++func TestNotInConditions(t *testing.T) {
++	compileLogical(t, `
++fun negval(a: u8) -> u8 {
++    if !a {
++        return 1
++    }
++    return 0
++}
++assert negval(0) == 1 via mir2
++assert negval(7) == 0 via mir2
++assert negval(0) == 1 via z80
++assert negval(7) == 0 via z80
++
++fun negcmp(a: u8) -> u8 {
++    if !(a == 5) {
++        return 1
++    }
++    return 0
++}
++assert negcmp(6) == 1 via mir2
++assert negcmp(5) == 0 via mir2
++assert negcmp(6) == 1 via z80
++assert negcmp(5) == 0 via z80
++
++fun neglt(a: u8, b: u8) -> u8 {
++    if !(a < b) {
++        return 1
++    }
++    return 0
++}
++assert neglt(1, 2) == 0 via mir2
++assert neglt(2, 1) == 1 via mir2
++assert neglt(1, 2) == 0 via z80
++assert neglt(2, 1) == 1 via z80
++
++fun neglogical(a: u8, b: u8) -> u8 {
++    if !(a == 1 && b == 2) {
++        return 1
++    }
++    return 0
++}
++assert neglogical(1, 2) == 0 via mir2
++assert neglogical(1, 3) == 1 via mir2
++assert neglogical(1, 2) == 0 via z80
++assert neglogical(1, 3) == 1 via z80
++`)
++}
++
++// TestZeroParamLambdaCompat: the legacy zero-param lambda opener "||" (two
++// tokPipe in the old lexer) must still parse now that "||" is one token.
++func TestZeroParamLambdaCompat(t *testing.T) {
++	src := `
++fun f() -> u8 {
++    return range(0..3).forEach(|| { print_u8(1) })
++}
++`
++	m, err := nanz.Parse(src, "lam")
++	if err != nil {
++		t.Fatalf("parse zero-param lambda: %v", err)
++	}
++	found := false
++	for _, lf := range m.Funcs {
++		if strings.HasPrefix(lf.Name, "lambda_") && len(lf.Params) == 0 {
++			found = true
++		}
++	}
++	if !found {
++		t.Errorf("no zero-param lambda found in dump:\n%s", m.Dump())
++	}
++}
+\ No newline at end of file
+diff --git a/minzc/pkg/nanz/parse.go b/minzc/pkg/nanz/parse.go
+index 513b89b..6292988 100644
+--- a/minzc/pkg/nanz/parse.go
++++ b/minzc/pkg/nanz/parse.go
+@@ -32,6 +32,9 @@ package nanz
+ //
+ //	type        = '^' type | '[' type ';' INT ']' | IDENT
+ //	expr        = ... (Pratt parser, standard binary precedence)
++//	              precedence (loosest→tightest): || && | xor & == != < <= > >=
++//	              << >> + - * / %   — logical && / || short-circuit and
++//	              produce a bool result
+ //	match_expr  = 'match' expr '{' (pattern '=>' expr ',')* '}'
+ //	              — pattern = '_' | INT | IDENT | IDENT '(' IDENT ')'
+ //	              — exhaustive check for enums/ADTs
+@@ -112,6 +115,8 @@ const (
+ 	tokPercent    // %
+ 	tokAmp        // &
+ 	tokPipe       // |
++	tokAmpAmp     // && (logical AND, short-circuit)
++	tokPipePipe   // || (logical OR, short-circuit)
+ 	tokCaret      // ^ (also used as pointer dereference)
+ 	tokTilde      // ~
+ 	tokLtLt       // <<
+@@ -222,6 +227,14 @@ func (l *lexer) tokenize() {
+ 			l.emit(tokPipeGt, "|>", line)
+ 			l.pos += 2
+ 			continue
++		case ch == '|' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '|':
++			l.emit(tokPipePipe, "||", line)
++			l.pos += 2
++			continue
++		case ch == '&' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '&':
++			l.emit(tokAmpAmp, "&&", line)
++			l.pos += 2
++			continue
+ 		case ch == '=' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '>':
+ 			l.emit(tokFatArrow, "=>", line)
+ 			l.pos += 2
+@@ -3759,12 +3772,18 @@ func (p *parser) parseReturn() (hir.Stmt, error) {
+ 			}
+ 			return &hir.ReturnStmt{Vals: vals}, nil
+ 		}
+-		// Single parenthesised expression — consume ')' and treat as single return.
++		// Single parenthesised expression — consume ')'. The parenthesised
++		// expr may still be the left side of a larger expression
++		// (e.g. `return (a) && (b)`), so continue the binary parse from it.
+ 		if _, err2 := p.l.eat(tokRParen); err2 != nil {
+ 			return nil, err2
+ 		}
+-		p.warnUninitInExpr(first)
+-		return &hir.ReturnStmt{Val: first}, nil
++		val, err := p.parseBinaryRest(first, 0)
++		if err != nil {
++			return nil, err
++		}
++		p.warnUninitInExpr(val)
++		return &hir.ReturnStmt{Val: val}, nil
+ 	}
+ 	val, err := p.parseExpr()
+ 	if err != nil {
+@@ -4396,24 +4415,34 @@ type binop struct {
+ 	prec int
+ }
+ 
++// Binary operator precedence, loosest → tightest (higher number binds tighter):
++//
++//	|| (1) < && (2) < | (3) < xor (4) < & (5) < == != (6) < < <= > >= (7)
++//	     < << >> (8) < + - (9) < * / % (10)
++//
++// Logical && / || bind looser than every bitwise operator and comparison;
++// the relative order of the bitwise, comparison, shift and arithmetic
++// operators is unchanged from the original table (shifted by +2).
+ var binops = map[tokKind]binop{
+-	tokPipe: {"|", 1},
++	tokPipePipe: {"||", 1},
++	tokAmpAmp:   {"&&", 2},
++	tokPipe:     {"|", 3},
+ 	// XOR uses the `xor` keyword operator (see parseBinary), not ^.
+ 	// ^ is reserved exclusively for postfix pointer dereference.
+-	tokAmp:     {"&", 3},
+-	tokEqEq:    {"==", 4},
+-	tokBangEq:  {"!=", 4},
+-	tokLt:      {"<", 5},
+-	tokLtEq:    {"<=", 5},
+-	tokGt:      {">", 5},
+-	tokGtEq:    {">=", 5},
+-	tokLtLt:    {"<<", 6},
+-	tokGtGt:    {">>", 6},
+-	tokPlus:    {"+", 7},
+-	tokMinus:   {"-", 7},
+-	tokStar:    {"*", 8},
+-	tokSlash:   {"/", 8},
+-	tokPercent: {"%", 8},
++	tokAmp:     {"&", 5},
++	tokEqEq:    {"==", 6},
++	tokBangEq:  {"!=", 6},
++	tokLt:      {"<", 7},
++	tokLtEq:    {"<=", 7},
++	tokGt:      {">", 7},
++	tokGtEq:    {">=", 7},
++	tokLtLt:    {"<<", 8},
++	tokGtGt:    {">>", 8},
++	tokPlus:    {"+", 9},
++	tokMinus:   {"-", 9},
++	tokStar:    {"*", 10},
++	tokSlash:   {"/", 10},
++	tokPercent: {"%", 10},
+ }
+ 
+ func (p *parser) parseBinary(minPrec int) (hir.Expr, error) {
+@@ -4421,6 +4450,12 @@ func (p *parser) parseBinary(minPrec int) (hir.Expr, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	return p.parseBinaryRest(lhs, minPrec)
++}
++
++// parseBinaryRest continues a binary-expression parse that already has its
++// left-hand side (used by parseReturn's parenthesised-expression path).
++func (p *parser) parseBinaryRest(lhs hir.Expr, minPrec int) (hir.Expr, error) {
+ 	for {
+ 		t := p.l.peek()
+ 		// "expr as type" cast — high precedence postfix.
+@@ -4471,10 +4506,10 @@ func (p *parser) parseBinary(minPrec int) (hir.Expr, error) {
+ 			}
+ 			continue
+ 		}
+-		// `xor`/`XOR` keyword operator — bitwise XOR (precedence 2, between | and &).
+-		if t.kind == tokIdent && (t.val == "xor" || t.val == "XOR") && minPrec < 2 {
++		// `xor`/`XOR` keyword operator — bitwise XOR (precedence 4, between | and &).
++		if t.kind == tokIdent && (t.val == "xor" || t.val == "XOR") && minPrec < 4 {
+ 			p.l.next()
+-			rhs, err := p.parseBinary(2)
++			rhs, err := p.parseBinary(4)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+@@ -5075,6 +5110,11 @@ func (p *parser) parsePrimary() (hir.Expr, error) {
+ 		// |params| expr  or  |params| { stmts }  — non-capturing lambda
+ 		return p.parseLambda()
+ 
++	case tokPipePipe:
++		// || expr — zero-parameter lambda (in operand position "||" can only
++		// be a lambda opener; as a binary operator it is handled in parseBinary).
++		return p.parseLambda()
++
+ 	case tokAt:
+ 		// @print(expr), @print_nl(), @print_u8(expr), @ptr(T, addr)
+ 		p.l.next()
+@@ -5338,36 +5378,41 @@ func paramTysFromFunc(f *hir.Func) []mir2.Ty {
+ //	lambda = '|' [param (',' param)*] '|' ('{' stmt* '}' | expr)
+ //	param  = IDENT [':' type]
+ func (p *parser) parseLambda() (hir.Expr, error) {
+-	if _, err := p.l.eat(tokPipe); err != nil {
+-		return nil, err
+-	}
+-
+ 	// Parse parameter list: |x: u8, y: u8|  or  |x, y|  or  ||
++	// A zero-parameter lambda written "||" lexes as a single tokPipePipe
++	// token (the lexer merges the two '|'); accept it as both delimiters.
+ 	var params []hir.Param
+-	for !p.l.is(tokPipe) && !p.l.is(tokEOF) {
+-		pname, err := p.l.eat(tokIdent)
+-		if err != nil {
+-			return nil, fmt.Errorf("line %d: lambda: expected parameter name: %w", pname.line, err)
+-		}
+-		pty := mir2.Ty(mir2.TyU8) // default type
+-		if p.lambdaHintTy != nil {
+-			pty = p.lambdaHintTy
++	if p.l.is(tokPipePipe) {
++		p.l.next()
++	} else {
++		if _, err := p.l.eat(tokPipe); err != nil {
++			return nil, err
+ 		}
+-		if p.l.is(tokColon) {
+-			p.l.next()
+-			pty, err = p.parseType()
++		for !p.l.is(tokPipe) && !p.l.is(tokEOF) {
++			pname, err := p.l.eat(tokIdent)
+ 			if err != nil {
+-				return nil, err
++				return nil, fmt.Errorf("line %d: lambda: expected parameter name: %w", pname.line, err)
++			}
++			pty := mir2.Ty(mir2.TyU8) // default type
++			if p.lambdaHintTy != nil {
++				pty = p.lambdaHintTy
++			}
++			if p.l.is(tokColon) {
++				p.l.next()
++				pty, err = p.parseType()
++				if err != nil {
++					return nil, err
++				}
++			}
++			params = append(params, hir.Param{Name: pname.val, Ty: pty})
++			if p.l.is(tokComma) {
++				p.l.next()
+ 			}
+ 		}
+-		params = append(params, hir.Param{Name: pname.val, Ty: pty})
+-		if p.l.is(tokComma) {
+-			p.l.next()
++		if _, err := p.l.eat(tokPipe); err != nil {
++			return nil, fmt.Errorf("lambda: expected closing '|': %w", err)
+ 		}
+ 	}
+-	if _, err := p.l.eat(tokPipe); err != nil {
+-		return nil, fmt.Errorf("lambda: expected closing '|': %w", err)
+-	}
+ 
+ 	// Parse body: block { ... } or single expression → implicit return
+ 	var body *hir.Block
+@@ -5469,7 +5514,7 @@ func matchOpOverload(ovs []opOverload, lTy, rTy mir2.Ty) (opOverload, bool) {
+ 
+ func resultTy(l, r mir2.Ty, op string) mir2.Ty {
+ 	switch op {
+-	case "==", "!=", "<", "<=", ">", ">=":
++	case "==", "!=", "<", "<=", ">", ">=", "&&", "||":
+ 		return mir2.TyBool
+ 	}
+ 	if l == mir2.TyU16 || r == mir2.TyU16 {

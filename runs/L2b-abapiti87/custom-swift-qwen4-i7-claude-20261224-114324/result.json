@@ -1,0 +1,31 @@
+{
+  "status": "RESOLVED",
+  "f2p": [
+    {
+      "cmd": "go test -count=1 ./hir/abap/",
+      "rc": 0
+    }
+  ],
+  "p2p": [
+    {
+      "cmd": "go test -count=1 ./hir/",
+      "rc": 0
+    }
+  ],
+  "patch_lines": 1578,
+  "task": "L2b-abapiti87",
+  "level": "L2",
+  "executor": "custom-swift-qwen4-i7-claude",
+  "harness": "claude",
+  "provider": "custom",
+  "model": "swift-qwen4-35b-a3b-q4_k_xl",
+  "effort": "high",
+  "agent_exit": 0,
+  "duration_s": 1441,
+  "stop": "DONE",
+  "leak_suspect": false,
+  "harness_version": "2.1.288 (Claude Code)",
+  "net_policy": "open",
+  "protocol": "time-scaled-v1",
+  "internal_review_rounds": 0
+}

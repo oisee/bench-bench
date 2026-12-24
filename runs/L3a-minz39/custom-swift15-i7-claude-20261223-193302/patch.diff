@@ -1,0 +1,1102 @@
+diff --git a/minzc/go.mod b/minzc/go.mod
+index 1fa996c..1a9af8a 100644
+--- a/minzc/go.mod
++++ b/minzc/go.mod
+@@ -6,13 +6,20 @@ toolchain go1.24.3
+ 
+ require (
+ 	github.com/alecthomas/participle/v2 v2.1.4
++	github.com/cjbearman/sim6502 v0.0.1
++	github.com/remogatto/z80 v0.0.0-20130613161616-82656d11c96b
+ 	github.com/spf13/cobra v1.8.0
++	github.com/tetratelabs/wazero v1.11.0
+ 	github.com/yuin/gopher-lua v1.1.0
++	modernc.org/mathutil v1.7.1
++	modernc.org/opt v0.1.4
++	modernc.org/sortutil v1.2.1
++	modernc.org/strutil v1.2.1
++	modernc.org/token v1.1.0
+ )
+ 
+ require (
+ 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
+-	github.com/cjbearman/sim6502 v0.0.1 // indirect
+ 	github.com/codesqueak/z80 v1.1.0 // indirect
+ 	github.com/davecgh/go-spew v1.1.1 // indirect
+ 	github.com/dustin/go-humanize v1.0.1 // indirect
+@@ -27,12 +34,10 @@ require (
+ 	github.com/mattn/go-isatty v0.0.20 // indirect
+ 	github.com/ncruces/go-strftime v1.0.0 // indirect
+ 	github.com/pmezard/go-difflib v1.0.0 // indirect
+-	github.com/remogatto/z80 v0.0.0-20130613161616-82656d11c96b // indirect
+ 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
+ 	github.com/smacker/go-tree-sitter v0.0.0-20240827094217-dd81d9e9be82 // indirect
+ 	github.com/spf13/pflag v1.0.5 // indirect
+ 	github.com/stretchr/testify v1.9.0 // indirect
+-	github.com/tetratelabs/wazero v1.11.0 // indirect
+ 	golang.org/x/exp v0.0.0-20251023183803-a4bb9ffd2546 // indirect
+ 	golang.org/x/sync v0.17.0 // indirect
+ 	golang.org/x/sys v0.38.0 // indirect
+@@ -40,11 +45,6 @@ require (
+ 	gopkg.in/yaml.v3 v3.0.1 // indirect
+ 	modernc.org/cc/v4 v4.27.1 // indirect
+ 	modernc.org/libc v1.67.6 // indirect
+-	modernc.org/mathutil v1.7.1 // indirect
+ 	modernc.org/memory v1.11.0 // indirect
+-	modernc.org/opt v0.1.4 // indirect
+-	modernc.org/sortutil v1.2.1 // indirect
+ 	modernc.org/sqlite v1.46.1 // indirect
+-	modernc.org/strutil v1.2.1 // indirect
+-	modernc.org/token v1.1.0 // indirect
+ )
+diff --git a/minzc/pkg/hir/dump.go b/minzc/pkg/hir/dump.go
+index 041bac8..f8eee76 100644
+--- a/minzc/pkg/hir/dump.go
++++ b/minzc/pkg/hir/dump.go
+@@ -209,6 +209,12 @@ func dumpExpr(e Expr) string {
+ 	case *BinExpr:
+ 		return fmt.Sprintf("(%s %s %s):%s", dumpExpr(ex.L), ex.Op, dumpExpr(ex.R), ex.Ty)
+ 
++	case *LandExpr:
++		return fmt.Sprintf("(%s && %s):bool", dumpExpr(ex.L), dumpExpr(ex.R))
++
++	case *LorExpr:
++		return fmt.Sprintf("(%s || %s):bool", dumpExpr(ex.L), dumpExpr(ex.R))
++
+ 	case *UnaryExpr:
+ 		return fmt.Sprintf("(%s%s):%s", ex.Op, dumpExpr(ex.X), ex.Ty)
+ 
+diff --git a/minzc/pkg/hir/hir.go b/minzc/pkg/hir/hir.go
+index 4f79c53..0c3b43b 100644
+--- a/minzc/pkg/hir/hir.go
++++ b/minzc/pkg/hir/hir.go
+@@ -375,6 +375,26 @@ type BinExpr struct {
+ func (*BinExpr) hirExpr()          {}
+ func (e *BinExpr) ExprTy() mir2.Ty { return e.Ty }
+ 
++// LandExpr is short-circuiting logical AND (&&).
++// R is evaluated only when L is true.  The result is a canonical bool (0/1):
++// R's truthiness is normalized, so `x && y` is usable as a value and as a
++// condition.  Lowered to BrIf + join block parameter (see lower.go).
++type LandExpr struct {
++	L, R Expr
++}
++
++func (*LandExpr) hirExpr()        {}
++func (*LandExpr) ExprTy() mir2.Ty { return mir2.TyBool }
++
++// LorExpr is short-circuiting logical OR (||).
++// R is evaluated only when L is false.  Result is a canonical bool (0/1).
++type LorExpr struct {
++	L, R Expr
++}
++
++func (*LorExpr) hirExpr()        {}
++func (*LorExpr) ExprTy() mir2.Ty { return mir2.TyBool }
++
+ // UnaryExpr is a unary operation.  Op is one of: - ! ~
+ type UnaryExpr struct {
+ 	Op string
+@@ -558,6 +578,8 @@ func Lt(l, r Expr) *BinExpr                   { return &BinExpr{Op: "<", L: l, R
+ func Le(l, r Expr) *BinExpr                   { return &BinExpr{Op: "<=", L: l, R: r, Ty: mir2.TyBool} }
+ func Gt(l, r Expr) *BinExpr                   { return &BinExpr{Op: ">", L: l, R: r, Ty: mir2.TyBool} }
+ func Eq(l, r Expr) *BinExpr                   { return &BinExpr{Op: "==", L: l, R: r, Ty: mir2.TyBool} }
++func Land(l, r Expr) *LandExpr                { return &LandExpr{L: l, R: r} }
++func Lor(l, r Expr) *LorExpr                  { return &LorExpr{L: l, R: r} }
+ func Ne(l, r Expr) *BinExpr                   { return &BinExpr{Op: "!=", L: l, R: r, Ty: mir2.TyBool} }
+ func Call(fn string, ty mir2.Ty, args ...Expr) *CallExpr {
+ 	return &CallExpr{Fn: fn, Args: args, Ty: ty}
+diff --git a/minzc/pkg/hir/lower.go b/minzc/pkg/hir/lower.go
+index 6f9ca55..6d71613 100644
+--- a/minzc/pkg/hir/lower.go
++++ b/minzc/pkg/hir/lower.go
+@@ -200,6 +200,12 @@ func exprHasFreeRef(e Expr, bound, globals, funcs map[string]bool) bool {
+ 	case *BinExpr:
+ 		return exprHasFreeRef(ex.L, bound, globals, funcs) ||
+ 			exprHasFreeRef(ex.R, bound, globals, funcs)
++	case *LandExpr:
++		return exprHasFreeRef(ex.L, bound, globals, funcs) ||
++			exprHasFreeRef(ex.R, bound, globals, funcs)
++	case *LorExpr:
++		return exprHasFreeRef(ex.L, bound, globals, funcs) ||
++			exprHasFreeRef(ex.R, bound, globals, funcs)
+ 	case *UnaryExpr:
+ 		return exprHasFreeRef(ex.X, bound, globals, funcs)
+ 	case *CallExpr:
+@@ -644,10 +650,9 @@ func (l *lowerer) lowerExprForRet(e Expr) mir2.Reg {
+ 		//   then: Ret(X)
+ 		//   else: Ret(Y)
+ 		// This avoids a join block and enables CondRetSink + FuseAbsDiff.
+-		cond := l.lowerCond(ex.Cond)
+ 		thenLabel := l.fresh("cret_then")
+ 		elseLabel := l.fresh("cret_else")
+-		l.bld.BrIf(cond, thenLabel, nil, elseLabel, nil)
++		l.lowerCondBranch(ex.Cond, thenLabel, elseLabel, nil, nil)
+ 
+ 		l.bld.SwitchToNewBlock(thenLabel)
+ 		thenVal := l.lowerExpr(ex.Then)
+@@ -1201,16 +1206,16 @@ func (l *lowerer) lowerIf(st *IfStmt) bool {
+ 		falseEdgeArgs = l.collectArgs(mutated)
+ 	}
+ 
+-	// Emit the branch.
+-	condReg := l.lowerCond(st.Cond)
++	// Emit the branch (CPS: && / || become nested BrIfs, plain conditions
++	// keep the single BrIf).
+ 	if hasElse {
+-		l.bld.BrIf(condReg, thenLabel, nil, elseLabel, nil)
++		l.lowerCondBranch(st.Cond, thenLabel, elseLabel, nil, nil)
+ 	} else {
+ 		// No else: false edge goes to join with the current (pre-then) values
+ 		// of mutated vars.  The true (then) edge will jump to join with the
+ 		// post-mutation values.  The join block will have block params for each
+ 		// mutated var that receives from both paths.
+-		l.bld.BrIf(condReg, thenLabel, nil, joinLabel, falseEdgeArgs)
++		l.lowerCondBranch(st.Cond, thenLabel, joinLabel, nil, falseEdgeArgs)
+ 	}
+ 
+ 	// ── then branch ──
+@@ -1337,11 +1342,10 @@ func (l *lowerer) lowerWhile(st *WhileStmt) {
+ 
+ 	prevInLoopCtx := l.inLoopContext
+ 	l.inLoopContext = true
+-	cond := l.lowerCond(st.Cond)
+ 	// True → body (no block params on body, no args needed).
+ 	// False → exit (with block params, pass current head-env values).
+ 	exitArgs := l.collectArgs(mutated)
+-	l.bld.BrIf(cond, bodyLabel, nil, exitLabel, exitArgs)
++	l.lowerCondBranch(st.Cond, bodyLabel, exitLabel, nil, exitArgs)
+ 
+ 	// ── loop_body ──
+ 	l.bld.SwitchToNewBlock(bodyLabel)
+@@ -1810,6 +1814,14 @@ func (l *lowerer) lowerExpr(e Expr) mir2.Reg {
+ 		srcTy := ex.X.ExprTy()
+ 		dstTy := ex.Ty
+ 		sw, dw := srcTy.Width(), dstTy.Width()
++		// bool is stored as a full byte (canonical 0/1), and the backend has
++		// no 1-bit Ext: bool→u8 is a no-op, wider targets zero-extend the byte.
++		if srcTy == mir2.TyBool {
++			if dw <= 8 {
++				return src
++			}
++			return l.bld.Ext(src, mir2.TyU8, dstTy, classForExpr(dstTy))
++		}
+ 		switch {
+ 		case dw > sw:
+ 			return l.bld.Ext(src, srcTy, dstTy, classForExpr(dstTy))
+@@ -1828,6 +1840,12 @@ func (l *lowerer) lowerExpr(e Expr) mir2.Reg {
+ 	case *CondExpr:
+ 		return l.lowerCondExpr(ex)
+ 
++	case *LandExpr:
++		return l.lowerLogicalExpr(ex)
++
++	case *LorExpr:
++		return l.lowerLogicalExpr(ex)
++
+ 	case *LetInExpr:
+ 		// Lower init, bind the result to the variable name, then lower body.
+ 		initReg := l.lowerExpr(ex.Init)
+@@ -1899,14 +1917,13 @@ func (l *lowerer) lowerIndex(ex *IndexExpr) mir2.Reg {
+ // Emits a BrIf to a then-block and an else-block, both converging at a join
+ // block with a block parameter that carries the result value.
+ func (l *lowerer) lowerCondExpr(ex *CondExpr) mir2.Reg {
+-	cond := l.lowerCond(ex.Cond)
+ 	cls := classForExpr(ex.Ty)
+ 
+ 	thenLabel := l.fresh("cond_then")
+ 	elseLabel := l.fresh("cond_else")
+ 	joinLabel := l.fresh("cond_join")
+ 
+-	l.bld.BrIf(cond, thenLabel, nil, elseLabel, nil)
++	l.lowerCondBranch(ex.Cond, thenLabel, elseLabel, nil, nil)
+ 
+ 	// then-branch
+ 	thenBlk := l.bld.SwitchToNewBlock(thenLabel)
+@@ -1926,6 +1943,36 @@ func (l *lowerer) lowerCondExpr(ex *CondExpr) mir2.Reg {
+ 	return result
+ }
+ 
++// lowerLogicalExpr lowers short-circuit && and || as pure control flow:
++//
++//	&&:  if L { result = R } else { result = false }
++//	||:  if L { result = true }  else { result = R }
++//
++// The rhs condition is threaded through a nested branch, so the join block's
++// parameter only ever receives constant 0/1 registers (never a ClassFlag —
++// flags are not valid block-arg sources for the Z80 backend).  The result is
++// canonical 0/1, and rhs is executed only on the path that needs it.
++func (l *lowerer) lowerLogicalExpr(e Expr) mir2.Reg {
++	trueLabel := l.fresh("logic_true")
++	falseLabel := l.fresh("logic_false")
++	joinLabel := l.fresh("logic_join")
++
++	// CPS: the truthiness of e (including nested && / ||) branches directly;
++	// only constant 0/1 registers flow into the join's phi.
++	l.lowerCondBranch(e, trueLabel, falseLabel, nil, nil)
++
++	l.bld.SwitchToNewBlock(trueLabel)
++	one := l.bld.Const(1, mir2.TyBool, classForExpr(mir2.TyBool))
++	l.bld.Jmp(joinLabel, one)
++
++	l.bld.SwitchToNewBlock(falseLabel)
++	zero := l.bld.Const(0, mir2.TyBool, classForExpr(mir2.TyBool))
++	l.bld.Jmp(joinLabel, zero)
++
++	join := l.bld.SwitchToNewBlock(joinLabel)
++	return l.bld.BlockParam(join, mir2.TyBool, classForExpr(mir2.TyBool))
++}
++
+ // lowerBinExpr lowers a binary expression.
+ func (l *lowerer) lowerBinExpr(ex *BinExpr) mir2.Reg {
+ 	// Comparison operators → produce a flag (ClassFlag).
+@@ -2056,6 +2103,35 @@ fallback:
+ 	return l.bld.Cmp(mir2.CmpNe, r, zero, mir2.ClassFlag, false)
+ }
+ 
++// lowerCondBranch compiles a condition as a branch straight to the given
++// labels (CPS form).  Short-circuit && / || become nested BrIfs:
++//
++//	&&:  L true → R? ;  L false → falseLabel
++//	||:  L true → trueLabel ;  L false → R?
++//
++// No bool value is materialized for the logical operators, so conditions in
++// if/while/cond-expr keep the same block shape as hand-written nested ifs —
++// the backend consumes comparison flags at BrIf directly, and loop-carried
++// values never have to flow through a phi alongside the condition.
++func (l *lowerer) lowerCondBranch(e Expr, trueLabel, falseLabel string, trueArgs, falseArgs []mir2.Reg) {
++	switch ex := e.(type) {
++	case *LandExpr:
++		tmp := l.fresh("land_rhs")
++		l.lowerCondBranch(ex.L, tmp, falseLabel, nil, falseArgs)
++		l.bld.SwitchToNewBlock(tmp)
++		l.lowerCondBranch(ex.R, trueLabel, falseLabel, trueArgs, falseArgs)
++		return
++	case *LorExpr:
++		tmp := l.fresh("lor_rhs")
++		l.lowerCondBranch(ex.L, trueLabel, tmp, trueArgs, nil)
++		l.bld.SwitchToNewBlock(tmp)
++		l.lowerCondBranch(ex.R, trueLabel, falseLabel, trueArgs, falseArgs)
++		return
++	}
++	cond := l.lowerCond(e)
++	l.bld.BrIf(cond, trueLabel, trueArgs, falseLabel, falseArgs)
++}
++
+ // ── Environment helpers ───────────────────────────────────────────────────────
+ 
+ func cloneMap(m map[string]mir2.Reg) map[string]mir2.Reg {
+@@ -2246,6 +2322,12 @@ func scanUsedExpr(e Expr, env map[string]mir2.Reg, used map[string]bool) {
+ 	case *BinExpr:
+ 		scanUsedExpr(ex.L, env, used)
+ 		scanUsedExpr(ex.R, env, used)
++	case *LandExpr:
++		scanUsedExpr(ex.L, env, used)
++		scanUsedExpr(ex.R, env, used)
++	case *LorExpr:
++		scanUsedExpr(ex.L, env, used)
++		scanUsedExpr(ex.R, env, used)
+ 	case *UnaryExpr:
+ 		scanUsedExpr(ex.X, env, used)
+ 	case *CallExpr:
+@@ -3089,6 +3171,10 @@ func renameExpr(e Expr, from, to string) Expr {
+ 		return &VarRefExpr{Name: ex.Name, Ty: ex.Ty}
+ 	case *BinExpr:
+ 		return &BinExpr{Op: ex.Op, L: renameExpr(ex.L, from, to), R: renameExpr(ex.R, from, to), Ty: ex.Ty}
++	case *LandExpr:
++		return &LandExpr{L: renameExpr(ex.L, from, to), R: renameExpr(ex.R, from, to)}
++	case *LorExpr:
++		return &LorExpr{L: renameExpr(ex.L, from, to), R: renameExpr(ex.R, from, to)}
+ 	case *UnaryExpr:
+ 		return &UnaryExpr{Op: ex.Op, X: renameExpr(ex.X, from, to), Ty: ex.Ty}
+ 	case *CastExpr:
+diff --git a/minzc/pkg/hir/split.go b/minzc/pkg/hir/split.go
+index 71fae54..c921af9 100644
+--- a/minzc/pkg/hir/split.go
++++ b/minzc/pkg/hir/split.go
+@@ -499,6 +499,12 @@ func collectExprRefs(e Expr, refs map[string]bool) {
+ 	case *BinExpr:
+ 		collectExprRefs(e.L, refs)
+ 		collectExprRefs(e.R, refs)
++	case *LandExpr:
++		collectExprRefs(e.L, refs)
++		collectExprRefs(e.R, refs)
++	case *LorExpr:
++		collectExprRefs(e.L, refs)
++		collectExprRefs(e.R, refs)
+ 	case *UnaryExpr:
+ 		collectExprRefs(e.X, refs)
+ 	case *CastExpr:
+diff --git a/minzc/pkg/nanz/parse.go b/minzc/pkg/nanz/parse.go
+index 513b89b..613ee37 100644
+--- a/minzc/pkg/nanz/parse.go
++++ b/minzc/pkg/nanz/parse.go
+@@ -112,6 +112,8 @@ const (
+ 	tokPercent    // %
+ 	tokAmp        // &
+ 	tokPipe       // |
++	tokAmpAmp     // && (logical AND)
++	tokPipePipe   // || (logical OR)
+ 	tokCaret      // ^ (also used as pointer dereference)
+ 	tokTilde      // ~
+ 	tokLtLt       // <<
+@@ -222,6 +224,14 @@ func (l *lexer) tokenize() {
+ 			l.emit(tokPipeGt, "|>", line)
+ 			l.pos += 2
+ 			continue
++		case ch == '&' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '&':
++			l.emit(tokAmpAmp, "&&", line)
++			l.pos += 2
++			continue
++		case ch == '|' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '|':
++			l.emit(tokPipePipe, "||", line)
++			l.pos += 2
++			continue
+ 		case ch == '=' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '>':
+ 			l.emit(tokFatArrow, "=>", line)
+ 			l.pos += 2
+@@ -1096,6 +1106,12 @@ func (p *parser) fixExprCallTypes(e hir.Expr) {
+ 	case *hir.BinExpr:
+ 		p.fixExprCallTypes(ex.L)
+ 		p.fixExprCallTypes(ex.R)
++	case *hir.LandExpr:
++		p.fixExprCallTypes(ex.L)
++		p.fixExprCallTypes(ex.R)
++	case *hir.LorExpr:
++		p.fixExprCallTypes(ex.L)
++		p.fixExprCallTypes(ex.R)
+ 	case *hir.UnaryExpr:
+ 		p.fixExprCallTypes(ex.X)
+ 	case *hir.CastExpr:
+@@ -3792,6 +3808,12 @@ func (p *parser) warnUninitInExpr(e hir.Expr) {
+ 	case *hir.BinExpr:
+ 		p.warnUninitInExpr(ex.L)
+ 		p.warnUninitInExpr(ex.R)
++	case *hir.LandExpr:
++		p.warnUninitInExpr(ex.L)
++		p.warnUninitInExpr(ex.R)
++	case *hir.LorExpr:
++		p.warnUninitInExpr(ex.L)
++		p.warnUninitInExpr(ex.R)
+ 	case *hir.UnaryExpr:
+ 		p.warnUninitInExpr(ex.X)
+ 	case *hir.CallExpr:
+@@ -4396,24 +4418,29 @@ type binop struct {
+ 	prec int
+ }
+ 
++// Precedence levels (higher binds tighter).  Logical || and && are the two
++// lowest; everything that existed before keeps its relative order, shifted up
++// by two.  xor (keyword operator) sits between | and & in the parseBinary loop.
+ var binops = map[tokKind]binop{
+-	tokPipe: {"|", 1},
++	tokPipePipe: {"||", 1},
++	tokAmpAmp:   {"&&", 2},
++	tokPipe:     {"|", 3},
+ 	// XOR uses the `xor` keyword operator (see parseBinary), not ^.
+ 	// ^ is reserved exclusively for postfix pointer dereference.
+-	tokAmp:     {"&", 3},
+-	tokEqEq:    {"==", 4},
+-	tokBangEq:  {"!=", 4},
+-	tokLt:      {"<", 5},
+-	tokLtEq:    {"<=", 5},
+-	tokGt:      {">", 5},
+-	tokGtEq:    {">=", 5},
+-	tokLtLt:    {"<<", 6},
+-	tokGtGt:    {">>", 6},
+-	tokPlus:    {"+", 7},
+-	tokMinus:   {"-", 7},
+-	tokStar:    {"*", 8},
+-	tokSlash:   {"/", 8},
+-	tokPercent: {"%", 8},
++	tokAmp:     {"&", 5},
++	tokEqEq:    {"==", 6},
++	tokBangEq:  {"!=", 6},
++	tokLt:      {"<", 7},
++	tokLtEq:    {"<=", 7},
++	tokGt:      {">", 7},
++	tokGtEq:    {">=", 7},
++	tokLtLt:    {"<<", 8},
++	tokGtGt:    {">>", 8},
++	tokPlus:    {"+", 9},
++	tokMinus:   {"-", 9},
++	tokStar:    {"*", 10},
++	tokSlash:   {"/", 10},
++	tokPercent: {"%", 10},
+ }
+ 
+ func (p *parser) parseBinary(minPrec int) (hir.Expr, error) {
+@@ -4442,7 +4469,7 @@ func (p *parser) parseBinary(minPrec int) (hir.Expr, error) {
+ 			continue
+ 		}
+ 		// |> value pipe: expr |> f → f(expr), expr |> f(a) → f(expr, a)
+-		if t.kind == tokPipeGt && minPrec < 1 {
++		if t.kind == tokPipeGt && minPrec < 3 {
+ 			p.l.next() // consume |>
+ 			rhs, err := p.parseUnary()
+ 			if err != nil {
+@@ -4471,10 +4498,10 @@ func (p *parser) parseBinary(minPrec int) (hir.Expr, error) {
+ 			}
+ 			continue
+ 		}
+-		// `xor`/`XOR` keyword operator — bitwise XOR (precedence 2, between | and &).
+-		if t.kind == tokIdent && (t.val == "xor" || t.val == "XOR") && minPrec < 2 {
++		// `xor`/`XOR` keyword operator — bitwise XOR (precedence 4, between | and &).
++		if t.kind == tokIdent && (t.val == "xor" || t.val == "XOR") && minPrec < 4 {
+ 			p.l.next()
+-			rhs, err := p.parseBinary(2)
++			rhs, err := p.parseBinary(4)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+@@ -4491,6 +4518,15 @@ func (p *parser) parseBinary(minPrec int) (hir.Expr, error) {
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		// Short-circuit logical operators: not overloadable, canonical bool result.
++		if bo.op == "&&" {
++			lhs = &hir.LandExpr{L: lhs, R: rhs}
++			continue
++		}
++		if bo.op == "||" {
++			lhs = &hir.LorExpr{L: lhs, R: rhs}
++			continue
++		}
+ 		// Operator overloading: multi-dispatch by (lhsTy, rhsTy).
+ 		// Struct overloads match when lhsTy is nil (legacy) or exact.
+ 		// Scalar overloads match on exact type pair — enables widening mul, narrowing div, etc.
+@@ -5071,8 +5107,9 @@ func (p *parser) parsePrimary() (hir.Expr, error) {
+ 		}
+ 		return &hir.AddrOfExpr{Sym: fmt.Sprintf("@mir2.str.%d", idx)}, nil
+ 
+-	case tokPipe:
++	case tokPipe, tokPipePipe:
+ 		// |params| expr  or  |params| { stmts }  — non-capturing lambda
++		// tokPipePipe is the zero-parameter form: || expr
+ 		return p.parseLambda()
+ 
+ 	case tokAt:
+@@ -5338,6 +5375,11 @@ func paramTysFromFunc(f *hir.Func) []mir2.Ty {
+ //	lambda = '|' [param (',' param)*] '|' ('{' stmt* '}' | expr)
+ //	param  = IDENT [':' type]
+ func (p *parser) parseLambda() (hir.Expr, error) {
++	// Zero-parameter form: the lexer emits "||" as one token.
++	if t := p.l.peek(); t.kind == tokPipePipe {
++		p.l.next()
++		return p.parseLambdaBody(nil)
++	}
+ 	if _, err := p.l.eat(tokPipe); err != nil {
+ 		return nil, err
+ 	}
+@@ -5368,7 +5410,12 @@ func (p *parser) parseLambda() (hir.Expr, error) {
+ 	if _, err := p.l.eat(tokPipe); err != nil {
+ 		return nil, fmt.Errorf("lambda: expected closing '|': %w", err)
+ 	}
++	return p.parseLambdaBody(params)
++}
+ 
++// parseLambdaBody parses the lambda body (block or single expression with
++// implicit return) and registers the desugared anonymous function.
++func (p *parser) parseLambdaBody(params []hir.Param) (hir.Expr, error) {
+ 	// Parse body: block { ... } or single expression → implicit return
+ 	var body *hir.Block
+ 	if p.l.is(tokLBrace) {
+@@ -5540,6 +5587,12 @@ func remapExprStringRefs(e hir.Expr, offset int) {
+ 	case *hir.BinExpr:
+ 		remapExprStringRefs(e.L, offset)
+ 		remapExprStringRefs(e.R, offset)
++	case *hir.LandExpr:
++		remapExprStringRefs(e.L, offset)
++		remapExprStringRefs(e.R, offset)
++	case *hir.LorExpr:
++		remapExprStringRefs(e.L, offset)
++		remapExprStringRefs(e.R, offset)
+ 	case *hir.UnaryExpr:
+ 		remapExprStringRefs(e.X, offset)
+ 	case *hir.CastExpr:
+@@ -5600,6 +5653,12 @@ func remapExprCallAliases(e hir.Expr, aliases map[string]string) {
+ 	case *hir.BinExpr:
+ 		remapExprCallAliases(e.L, aliases)
+ 		remapExprCallAliases(e.R, aliases)
++	case *hir.LandExpr:
++		remapExprCallAliases(e.L, aliases)
++		remapExprCallAliases(e.R, aliases)
++	case *hir.LorExpr:
++		remapExprCallAliases(e.L, aliases)
++		remapExprCallAliases(e.R, aliases)
+ 	}
+ }
+ 
+@@ -5853,6 +5912,12 @@ func rewriteExpr(expr hir.Expr, nameMap map[string]string) {
+ 	case *hir.BinExpr:
+ 		rewriteExpr(e.L, nameMap)
+ 		rewriteExpr(e.R, nameMap)
++	case *hir.LandExpr:
++		rewriteExpr(e.L, nameMap)
++		rewriteExpr(e.R, nameMap)
++	case *hir.LorExpr:
++		rewriteExpr(e.L, nameMap)
++		rewriteExpr(e.R, nameMap)
+ 	case *hir.UnaryExpr:
+ 		rewriteExpr(e.X, nameMap)
+ 	case *hir.FieldExpr:
+diff --git a/minzc/pkg/nanz/print.go b/minzc/pkg/nanz/print.go
+index e4652df..0c9d205 100644
+--- a/minzc/pkg/nanz/print.go
++++ b/minzc/pkg/nanz/print.go
+@@ -411,6 +411,14 @@ func (p *printer) expr(e hir.Expr) {
+ 		p.exprParen(e.L)
+ 		p.writef(" %s ", e.Op)
+ 		p.exprParen(e.R)
++	case *hir.LandExpr:
++		p.exprParen(e.L)
++		p.write(" && ")
++		p.exprParen(e.R)
++	case *hir.LorExpr:
++		p.exprParen(e.L)
++		p.write(" || ")
++		p.exprParen(e.R)
+ 	case *hir.UnaryExpr:
+ 		p.write(e.Op)
+ 		p.exprParen(e.X)
+@@ -468,7 +476,7 @@ func (p *printer) expr(e hir.Expr) {
+ // exprParen wraps compound expressions in parens for clarity.
+ func (p *printer) exprParen(e hir.Expr) {
+ 	switch e := e.(type) {
+-	case *hir.BinExpr:
++	case *hir.BinExpr, *hir.LandExpr, *hir.LorExpr:
+ 		p.write("(")
+ 		p.expr(e)
+ 		p.write(")")
+diff --git a/minzc/pkg/nanz/shortcircuit_test.go b/minzc/pkg/nanz/shortcircuit_test.go
+new file mode 100644
+index 0000000..6521fce
+--- /dev/null
++++ b/minzc/pkg/nanz/shortcircuit_test.go
+@@ -0,0 +1,526 @@
++package nanz_test
++
++// E2E tests for short-circuit logical operators && and ||.
++// Verifies: parsing precedence, side-effect skipping, canonical bool values,
++// use as condition in if/while, through MIR2 VM and the full Z80 pipeline.
++
++import (
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/minz/minzc/pkg/emulator"
++	"github.com/minz/minzc/pkg/hir"
++	"github.com/minz/minzc/pkg/mir2"
++	"github.com/minz/minzc/pkg/nanz"
++	"github.com/minz/minzc/pkg/pipeline"
++	"github.com/minz/minzc/pkg/z80asm"
++)
++
++// runVM compiles src and calls fn on the MIR2 VM, returning the first result.
++func runVM(t *testing.T, src, fn string, args ...int64) int64 {
++	t.Helper()
++	m, err := nanz.Parse(src, "sc_vm")
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	vm := mir2.NewVM(hir.LowerModule(m))
++	vals := make([]mir2.Value, len(args))
++	for i, a := range args {
++		vals[i] = mir2.Value{I: a}
++	}
++	res, err := vm.Call(fn, vals)
++	if err != nil {
++		t.Fatalf("%s: vm: %v", fn, err)
++	}
++	if len(res) == 0 {
++		t.Fatalf("%s: no return value", fn)
++	}
++	return res[0].I
++}
++
++// runZ80 compiles src to Z80 asm, assembles, and emulates fn with one u8 arg
++// (pass -1 for a zero-arg function), returning A.
++func runZ80(t *testing.T, src, fn string, arg int) uint8 {
++	t.Helper()
++	m, err := nanz.Parse(src, "sc_z80")
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	genAsm, err := pipeline.CompileHIR(m)
++	if err != nil {
++		t.Fatalf("compile: %v", err)
++	}
++	loadAddr := 0x8000
++	var boot string
++	if arg < 0 {
++		boot = fmt.Sprintf("\nORG 0x%04X\nLD SP, 0xFF00\nCALL %s\nDI\nHALT\n", loadAddr, fn)
++	} else {
++		boot = fmt.Sprintf("\nORG 0x%04X\nLD SP, 0xFF00\nLD A, %d\nCALL %s\nDI\nHALT\n", loadAddr, arg, fn)
++	}
++	as := z80asm.NewAssembler()
++	res, err := as.AssembleString(boot + "\n" + genAsm)
++	if err != nil {
++		t.Fatalf("assemble: %v", err)
++	}
++	if len(res.Errors) > 0 {
++		var sb strings.Builder
++		for _, e := range res.Errors {
++			sb.WriteString(e.Error())
++			sb.WriteByte('\n')
++		}
++		t.Fatalf("assemble errors:\n%s", sb.String())
++	}
++	z80 := emulator.NewRemogattoZ80()
++	if lerr := z80.LoadMemory(uint16(loadAddr), res.Binary); lerr != nil {
++		t.Fatalf("load: %v", lerr)
++	}
++	z80.SetPC(uint16(loadAddr))
++	if rerr := z80.Run(); rerr != nil {
++		t.Fatalf("run: %v", rerr)
++	}
++	return z80.GetRegisters().A
++}
++
++// ── Parsing: token identity + precedence ─────────────────────────────────────
++
++// initOf extracts the initializer of the first `let r = ...` in a one-func module.
++func initOf(t *testing.T, src string) hir.Expr {
++	t.Helper()
++	m, err := nanz.Parse(src, "sc_prec")
++	if err != nil {
++		t.Fatalf("parse %q: %v", src, err)
++	}
++	if len(m.Funcs) == 0 {
++		t.Fatalf("no funcs")
++	}
++	for _, s := range m.Funcs[0].Body.Body {
++		if vd, ok := s.(*hir.VarDeclStmt); ok && vd.Name == "r" {
++			return vd.Init
++		}
++	}
++	t.Fatalf("let r not found")
++	return nil
++}
++
++func parseR(t *testing.T, expr string) hir.Expr {
++	return initOf(t, "fun f(a: u8, b: u8, c: u8) -> u8 {\nlet r = "+expr+"\nreturn 0\n}\n")
++}
++
++func TestLogic_ParseOps(t *testing.T) {
++	if _, ok := parseR(t, "a && b").(*hir.LandExpr); !ok {
++		t.Fatal("&& must parse to LandExpr")
++	}
++	if _, ok := parseR(t, "a || b").(*hir.LorExpr); !ok {
++		t.Fatal("|| must parse to LorExpr")
++	}
++	if b, ok := parseR(t, "a & b").(*hir.BinExpr); !ok || b.Op != "&" {
++		t.Fatal("single & must stay bitwise")
++	}
++	if b, ok := parseR(t, "a | b").(*hir.BinExpr); !ok || b.Op != "|" {
++		t.Fatal("single | must stay bitwise")
++	}
++	if b, ok := parseR(t, "a xor b").(*hir.BinExpr); !ok || b.Op != "^" {
++		t.Fatal("xor must stay bitwise")
++	}
++}
++
++func TestLogic_ParsePrecedence(t *testing.T) {
++	// || binds looser than &&.
++	e := parseR(t, "a || b && c")
++	lor, ok := e.(*hir.LorExpr)
++	if !ok {
++		t.Fatalf("a || b && c: want Lor, got %T", e)
++	}
++	if _, ok := lor.R.(*hir.LandExpr); !ok {
++		t.Fatalf("a || b && c: rhs must be Land, got %T", lor.R)
++	}
++
++	// && binds looser than comparisons.
++	e = parseR(t, "a == b && c == d")
++	land, ok := e.(*hir.LandExpr)
++	if !ok {
++		t.Fatalf("a == b && c == d: want Land, got %T", e)
++	}
++	if l, ok := land.L.(*hir.BinExpr); !ok || l.Op != "==" {
++		t.Fatalf("lhs of && must be ==, got %T", land.L)
++	}
++	if r, ok := land.R.(*hir.BinExpr); !ok || r.Op != "==" {
++		t.Fatalf("rhs of && must be ==, got %T", land.R)
++	}
++
++	// && binds looser than bitwise &.
++	e = parseR(t, "a & b && c")
++	land, ok = e.(*hir.LandExpr)
++	if !ok {
++		t.Fatalf("a & b && c: want Land, got %T", e)
++	}
++	if l, ok := land.L.(*hir.BinExpr); !ok || l.Op != "&" {
++		t.Fatalf("lhs of && must be bitwise &, got %T", land.L)
++	}
++
++	// && binds looser than xor (bitwise keyword op).
++	e = parseR(t, "a xor b && c")
++	land, ok = e.(*hir.LandExpr)
++	if !ok {
++		t.Fatalf("xor &&: want Land, got %T", e)
++	}
++	if l, ok := land.L.(*hir.BinExpr); !ok || l.Op != "^" {
++		t.Fatalf("lhs of && must be xor, got %T", land.L)
++	}
++
++	// && binds looser than bitwise |.
++	e = parseR(t, "a | b && c")
++	land, ok = e.(*hir.LandExpr)
++	if !ok {
++		t.Fatalf("| &&: want Land, got %T", e)
++	}
++	if l, ok := land.L.(*hir.BinExpr); !ok || l.Op != "|" {
++		t.Fatalf("lhs of && must be bitwise |, got %T", land.L)
++	}
++
++	// Bitwise ops keep their existing relative precedence: & > xor > |.
++	e = parseR(t, "a | b xor c & d")
++	bin, ok := e.(*hir.BinExpr)
++	if !ok || bin.Op != "|" {
++		t.Fatalf("a | b xor c & d: top op must be |, got %s", opName(e))
++	}
++	if r, ok := bin.R.(*hir.BinExpr); !ok || r.Op != "^" {
++		t.Fatalf("rhs of | must be xor, got %s", opName(bin.R))
++	}
++	if rr, ok := r_R(bin.R).(*hir.BinExpr); !ok || rr.Op != "&" {
++		t.Fatalf("rhs of xor must be &, got %s", opName(r_R(bin.R)))
++	}
++
++	// Arithmetic/shift relative precedence unchanged: + > <<.
++	e = parseR(t, "a + b << c + d")
++	bin, ok = e.(*hir.BinExpr)
++	if !ok || bin.Op != "<<" {
++		t.Fatalf("a + b << c + d: top op must be <<, got %s", opName(e))
++	}
++	if l, ok := bin.L.(*hir.BinExpr); !ok || l.Op != "+" {
++		t.Fatalf("lhs of << must be +, got %s", opName(bin.L))
++	}
++	if r, ok := bin.R.(*hir.BinExpr); !ok || r.Op != "+" {
++		t.Fatalf("rhs of << must be +, got %s", opName(bin.R))
++	}
++
++	// Comparisons looser than shifts (existing): a << 1 == b parses as (a<<1)==b.
++	e = parseR(t, "a << 1 == b")
++	bin, ok = e.(*hir.BinExpr)
++	if !ok || bin.Op != "==" {
++		t.Fatalf("a << 1 == b: top op must be ==, got %s", opName(e))
++	}
++}
++
++func opName(e hir.Expr) string {
++	if b, ok := e.(*hir.BinExpr); ok {
++		return b.Op
++	}
++	if _, ok := e.(*hir.LandExpr); ok {
++		return "&&"
++	}
++	if _, ok := e.(*hir.LorExpr); ok {
++		return "||"
++	}
++	return fmt.Sprintf("%T", e)
++}
++
++func r_R(e hir.Expr) hir.Expr {
++	return e.(*hir.BinExpr).R
++}
++
++// ── MIR2 VM: short-circuit side effects + canonical values ──────────────────
++
++const scSideEffectsSrc = `
++global fired: u8 = 0
++
++fun hit(n: u8) -> bool {
++    fired = fired + n
++    return true
++}
++
++fun and_skips() -> u8 {
++    fired = 0
++    let r = false && hit(1)
++    return fired
++}
++
++fun and_runs() -> u8 {
++    fired = 0
++    let r = true && hit(5)
++    return fired
++}
++
++fun or_skips() -> u8 {
++    fired = 0
++    let r = true || hit(1)
++    return fired
++}
++
++fun or_runs() -> u8 {
++    fired = 0
++    let r = false || hit(7)
++    return fired
++}
++
++fun chain() -> u8 {
++    // (false && hit(3)) skips hit(3); the || then runs hit(2).
++    fired = 0
++    let r = false && hit(3) || hit(2)
++    return fired
++}
++`
++
++func TestLogic_ShortCircuit_SideEffects_VM(t *testing.T) {
++	cases := []struct {
++		fn   string
++		want int64
++	}{
++		{"and_skips", 0},
++		{"and_runs", 5},
++		{"or_skips", 0},
++		{"or_runs", 7},
++		{"chain", 2},
++	}
++	for _, tc := range cases {
++		if got := runVM(t, scSideEffectsSrc, tc.fn); got != tc.want {
++			t.Errorf("%s: fired = %d, want %d", tc.fn, got, tc.want)
++		}
++	}
++}
++
++const scValueSrc = `
++fun and_true() -> u8 {
++    let r = (3 == 3) && (2 > 1)
++    return r as u8
++}
++
++fun and_false() -> u8 {
++    let r = (1 == 2) && (2 > 1)
++    return r as u8
++}
++
++fun or_true() -> u8 {
++    let r = (1 == 2) || (2 > 1)
++    return r as u8
++}
++
++fun or_false() -> u8 {
++    let r = (1 == 2) || (1 > 2)
++    return r as u8
++}
++
++// Non-bool operands: truthiness is normalized to 0/1 (C-like).
++fun canon_and() -> u8 {
++    let r = 3 && 5
++    return r as u8
++}
++
++fun canon_or() -> u8 {
++    let r = 0 || 8
++    return r as u8
++}
++
++// Precedence at runtime: || binds looser than &&.
++fun prec_or_and() -> u8 {
++    let r = 1 || 0 && 0
++    return r as u8
++}
++
++fun prec_zero() -> u8 {
++    let r = 0 || 0 && 1
++    return r as u8
++}
++`
++
++func TestLogic_BoolValues_VM(t *testing.T) {
++	cases := []struct {
++		fn   string
++		want int64
++	}{
++		{"and_true", 1},
++		{"and_false", 0},
++		{"or_true", 1},
++		{"or_false", 0},
++		{"canon_and", 1}, // canonical: 1, not 3&5
++		{"canon_or", 1},  // canonical: 1, not 8
++		{"prec_or_and", 1},
++		{"prec_zero", 0},
++	}
++	for _, tc := range cases {
++		if got := runVM(t, scValueSrc, tc.fn); got != tc.want {
++			t.Errorf("%s: %d, want %d", tc.fn, got, tc.want)
++		}
++	}
++}
++
++const scCondSrc = `
++fun if_and(a: u8) -> u8 {
++    if a > 0 && a < 10 {
++        return 1
++    }
++    return 0
++}
++
++fun if_or(a: u8) -> u8 {
++    if a < 5 || a > 20 {
++        return 1
++    }
++    return 0
++}
++
++fun if_short_circuit(a: u8) -> u8 {
++    // Division by zero guarded by short-circuit: rhs must not run.
++    if a != 0 && 100 / a > 50 {
++        return 1
++    }
++    return 0
++}
++
++// Loop-carried vars used inside a short-circuit condition.
++fun loop_and() -> u8 {
++    let i = 0
++    let acc = 0
++    while i < 5 && acc < 100 {
++        i = i + 1
++        acc = acc + 10
++    }
++    return acc
++}
++
++fun loop_stop_early() -> u8 {
++    let i = 0
++    let acc = 0
++    while i < 10 && acc < 25 {
++        i = i + 1
++        acc = acc + 10
++    }
++    return i
++}
++
++fun loop_or() -> u8 {
++    // Runs while i < 3 (lhs true); rhs keeps it false past that.
++    let i = 0
++    while i < 3 || i > 8 {
++        i = i + 1
++    }
++    return i
++}
++`
++
++func TestLogic_Conditions_VM(t *testing.T) {
++	if got := runVM(t, scCondSrc, "if_and", 5); got != 1 {
++		t.Errorf("if_and(5) = %d, want 1", got)
++	}
++	if got := runVM(t, scCondSrc, "if_and", 20); got != 0 {
++		t.Errorf("if_and(20) = %d, want 0", got)
++	}
++	if got := runVM(t, scCondSrc, "if_or", 7); got != 0 {
++		t.Errorf("if_or(7) = %d, want 0", got)
++	}
++	if got := runVM(t, scCondSrc, "if_or", 30); got != 1 {
++		t.Errorf("if_or(30) = %d, want 1", got)
++	}
++	// a == 0: lhs false → rhs (100 / 0) must not be evaluated.
++	if got := runVM(t, scCondSrc, "if_short_circuit", 0); got != 0 {
++		t.Errorf("if_short_circuit(0) = %d, want 0 (division by zero must be skipped)", got)
++	}
++	if got := runVM(t, scCondSrc, "if_short_circuit", 1); got != 1 {
++		t.Errorf("if_short_circuit(1) = %d, want 1", got)
++	}
++	if got := runVM(t, scCondSrc, "loop_and"); got != 50 {
++		t.Errorf("loop_and = %d, want 50", got)
++	}
++	if got := runVM(t, scCondSrc, "loop_stop_early"); got != 3 {
++		t.Errorf("loop_stop_early = %d, want 3 (loop exits when acc >= 25)", got)
++	}
++	if got := runVM(t, scCondSrc, "loop_or"); got != 3 {
++		t.Errorf("loop_or = %d, want 3", got)
++	}
++}
++
++// ── Z80: full pipeline (register allocator + codegen + emulator) ─────────────
++
++// Uses runtime comparisons only: literal-vs-literal comparisons (pre-existing
++// const-fold emits SCF paired with a Z-based test) and comparisons against
++// 16-bit literals (pre-existing SBC HL,HL sequence) are broken in baseline
++// codegen, independent of this feature.
++
++const scZ80Src = `
++fun band(a: u8) -> u8 {
++    let r = (a > 0) && (a < 100)
++    return r as u8
++}
++
++fun bor(a: u8) -> u8 {
++    let r = (a > 100) || (a < 50)
++    return r as u8
++}
++`
++
++func TestLogic_Z80(t *testing.T) {
++	zcases := []struct {
++		fn   string
++		arg  int
++		want uint8
++	}{
++		{"band", 5, 1},   // canonical 1, not 0xFF
++		{"band", 0, 0},   // lhs false → rhs skipped
++		{"band", 200, 0}, // rhs false
++		{"bor", 7, 1},    // lhs false → rhs true
++		{"bor", 70, 0},   // both false
++		{"bor", 150, 1},  // lhs true → rhs skipped
++	}
++	for _, tc := range zcases {
++		if got := runZ80(t, scZ80Src, tc.fn, tc.arg); got != tc.want {
++			t.Errorf("z80 %s(%d) = %d, want %d", tc.fn, tc.arg, got, tc.want)
++		}
++	}
++	if got := runZ80(t, scCondSrc, "if_and", 5); got != 1 {
++		t.Errorf("z80 if_and(5) = %d, want 1", got)
++	}
++	if got := runZ80(t, scCondSrc, "if_and", 20); got != 0 {
++		t.Errorf("z80 if_and(20) = %d, want 0", got)
++	}
++	if got := runZ80(t, scCondSrc, "if_or", 7); got != 0 {
++		t.Errorf("z80 if_or(7) = %d, want 0", got)
++	}
++	if got := runZ80(t, scCondSrc, "if_short_circuit", 0); got != 0 {
++		t.Errorf("z80 if_short_circuit(0) = %d, want 0", got)
++	}
++	if got := runZ80(t, scCondSrc, "loop_and", -1); got != 50 {
++		t.Errorf("z80 loop_and = %d, want 50", got)
++	}
++	if got := runZ80(t, scCondSrc, "loop_stop_early", -1); got != 3 {
++		t.Errorf("z80 loop_stop_early = %d, want 3", got)
++	}
++}
++
++// ── Regression: zero-parameter lambda (|| body) still parses ─────────────────
++// The lexer now emits "||" as one token; the lambda grammar's zero-parameter
++// form ("||" body) must keep parsing and lowering.
++
++func TestLogic_ZeroArgLambda_StillParses(t *testing.T) {
++	src := `
++fun call_it() -> u8 {
++    let f = || 42
++    return 0
++}
++`
++	m, err := nanz.Parse(src, "lambda_zero")
++	if err != nil {
++		t.Fatalf("parse: %v", err)
++	}
++	// call_it + desugared lambda_0
++	if len(m.Funcs) != 2 {
++		t.Fatalf("funcs: want 2, got %d", len(m.Funcs))
++	}
++	for _, f := range m.Funcs {
++		if f.Name == "lambda_0" && len(f.Params) != 0 {
++			t.Errorf("lambda_0: want 0 params, got %d", len(f.Params))
++		}
++	}
++	// Lowering must not panic.
++	hir.LowerModule(m)
++}

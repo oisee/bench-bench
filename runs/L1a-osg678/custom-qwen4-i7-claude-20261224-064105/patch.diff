@@ -1,0 +1,63 @@
+diff --git a/tools/sql-literals.mjs b/tools/sql-literals.mjs
+index 70787f8..915d9b5 100644
+--- a/tools/sql-literals.mjs
++++ b/tools/sql-literals.mjs
+@@ -24,9 +24,56 @@
+  *
+  *  An escaped quote (`''`) is left alone, and nothing outside a literal is
+  *  touched: a column name, a keyword and the spacing of the statement mean
+- *  what they meant. */
++ *  what they meant.
++ *
++ *  Scanned by hand rather than with `/'((?:[^']|'')*)'/g`: V8 runs a nested
++ *  alternation inside a repetition on the native stack, and a statement
++ *  carrying one very large literal (a 15M-character ABAP dump body, say)
++ *  overflows it -- measured, `RangeError: Maximum call stack size exceeded`.
++ *  The loop below reproduces what that regex accepts and transforms, greedy
++ *  repetition and its one backtrack included, without recursion. */
+ export function trimLiterals(sql) {
+-  return sql.replace(/'((?:[^']|'')*)'/g, (m, inner) => "'" + inner.replace(/ +$/, "") + "'");
++  if (typeof sql !== "string" || sql.indexOf("'") === -1) return sql;
++  const parts = [];
++  let pos = 0; // end of the verbatim text already copied into parts
++  let i = 0; // scan position
++  let changed = false;
++  for (;;) {
++    const open = sql.indexOf("'", i);
++    if (open === -1) break;
++    // Walk the run after the opening quote: `''` is an escaped quote and is
++    // stepped over, any other quote closes the literal. If the end of the
++    // string is reached with every quote paired, the regex's greedy repetition
++    // gives the last pair back and closes at its first quote -- so that quote
++    // is the close here too. Only a run with no pair at all fails, and then
++    // the scan resumes one character after the opening quote, as the regex
++    // advancing its start position does.
++    let j = open + 1;
++    let close = -1;
++    let lastPair = -1;
++    while (j < sql.length) {
++      if (sql[j] === "'") {
++        if (sql[j + 1] === "'") { lastPair = j; j += 2; continue; }
++        close = j;
++        break;
++      }
++      const next = sql.indexOf("'", j);
++      if (next === -1) break;
++      j = next;
++    }
++    if (close === -1 && lastPair !== -1) close = lastPair;
++    if (close === -1) { i = open + 1; continue; }
++    const inner = sql.slice(open + 1, close);
++    let end = inner.length;
++    while (end > 0 && inner.charCodeAt(end - 1) === 32) end--; // trailing spaces only
++    parts.push(sql.slice(pos, open + 1), inner.slice(0, end), "'");
++    if (end !== inner.length) changed = true;
++    pos = close + 1;
++    i = pos;
++  }
++  if (!changed) return sql;
++  parts.push(sql.slice(pos));
++  return parts.join("");
+ }
+ 
+ /**

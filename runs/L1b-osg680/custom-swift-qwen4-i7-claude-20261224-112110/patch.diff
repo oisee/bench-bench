@@ -1,0 +1,720 @@
+diff --git a/tools/gogen/frontend.mjs b/tools/gogen/frontend.mjs
+index ba3b7bf..0620ea8 100644
+--- a/tools/gogen/frontend.mjs
++++ b/tools/gogen/frontend.mjs
+@@ -734,6 +734,12 @@ const NATIVE = new Map([
+   ["CL_ABAP_GZIP=>COMPRESS_BINARY", {fn: "abap.DeflateRaw", args: ["RAW_IN:xstring", "&GZIP_OUT:xstring", "&GZIP_OUT_LEN:i"]}],
+   ["CL_ABAP_GZIP=>DECOMPRESS_BINARY", {fn: "abap.InflateRaw", args: ["GZIP_IN:xstring", "&RAW_OUT:xstring", "&RAW_OUT_LEN:i"]}],
+   ["CL_HTTP_UTILITY=>IF_HTTP_UTILITY~ENCODE_BASE64", {fn: "abap.EncodeBase64", args: ["UNENCODED:string"]}],
++  // cl_http_utility=>decode_base64, open-abap-core's Buffer.from(encoded,
++  // "base64").toString(): abap.nodeBase64 decodes (both alphabets, padding
++  // optional, extraneous bytes ignored) and nodeutf8.Decode reads the bytes
++  // back as text (U+FFFD where not UTF-8). Node is the oracle, not A4H
++  // (ZCL_GOGEN_T_B64TEXT)
++  ["CL_HTTP_UTILITY=>IF_HTTP_UTILITY~DECODE_BASE64", {fn: "abap.DecodeBase64", args: ["ENCODED:string"]}],
+   // Native application host: the browser implementation of these classic
+   // frontend services is intentionally inert. In a compiled command the
+   // frontend is the local machine, so files and directories map to the OS.
+diff --git a/tools/gogen/go/README.md b/tools/gogen/go/README.md
+index ddff057..5367e00 100644
+--- a/tools/gogen/go/README.md
++++ b/tools/gogen/go/README.md
+@@ -16,6 +16,8 @@
+ 
+ `nodehdr/` implements Node-compatible duplicate-header joining for ICF and HTTP clients.
+ 
++`nodeutf8/` reads bytes as text the way Node does: `Decode` is `Buffer.toString`'s UTF-8 decoding, one U+FFFD per maximal ill-formed subpart. `abap.DecodeBase64` (`cl_http_utility=>decode_base64`) reads its decoded bytes through it.
++
+ `sxmlscan/` scans XML byte boundaries and UTF-8 text.
+ 
+ Go package tests sit beside their implementations as `*_test.go` files. The generated code and parity workflow are described in [gogen's README](../README.md).
+diff --git a/tools/gogen/go/abap/b64decode_test.go b/tools/gogen/go/abap/b64decode_test.go
+index c690cca..a27f6d5 100644
+--- a/tools/gogen/go/abap/b64decode_test.go
++++ b/tools/gogen/go/abap/b64decode_test.go
+@@ -19,3 +19,36 @@ func TestDecodeXBase64(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// TestDecodeBase64 is cl_http_utility=>decode_base64 against Node's
++// Buffer.from(encoded, "base64").toString() (the oracle, 2026-12-24; also
++// ZCL_GOGEN_T_B64TEXT): the same leniency as DECODE_X_BASE64, and the bytes
++// read back as Node reads them.
++func TestDecodeBase64(t *testing.T) {
++	for _, tc := range []struct{ encoded, text string }{
++		{"w6k=", "é"},
++		{"w6k", "é"},
++		{"4oKs", "€"},
++		{"8J+YgA==", "\U0001F600"},
++		{"8J-YgA==", "\U0001F600"},
++		{"+/8=", "\uFFFD\uFFFD"},
++		{"-_8=", "\uFFFD\uFFFD"},
++		{"wK8=", "\uFFFD\uFFFD"},
++		{"7aCA", "\uFFFD\uFFFD\uFFFD"},
++		{"4oI=", "\uFFFD"},
++		{"QcCvQg==", "A\uFFFD\uFFFDB"},
++		{"4oJB", "\uFFFDA"},
++		{"Y", ""},
++		{"Y Q==YQ==", "a"},
++		{"", ""},
++	} {
++		if got := DecodeBase64(&Session{}, tc.encoded); got != tc.text {
++			t.Errorf("DecodeBase64(%q) = %q, want %q", tc.encoded, got, tc.text)
++		}
++	}
++	// a round trip through encode_base64 keeps the text
++	const text = "héllo € \U0001F600"
++	if got := DecodeBase64(&Session{}, EncodeBase64(&Session{}, text)); got != text {
++		t.Errorf("round trip = %q, want %q", got, text)
++	}
++}
+diff --git a/tools/gogen/go/abap/conv.go b/tools/gogen/go/abap/conv.go
+index 17c7e05..13512de 100644
+--- a/tools/gogen/go/abap/conv.go
++++ b/tools/gogen/go/abap/conv.go
+@@ -708,28 +708,7 @@ func EncodeXBase64(s *Session, unencoded string) string {
+ // as raw bytes in the Go runtime, so the decoded bytes can be returned as a
+ // string without the hex conversion used by the Node transpiler runtime.
+ func DecodeXBase64(s *Session, encoded string) string {
+-	// Buffer.from(s, "base64") accepts both alphabets, ignores non-alphabet
+-	// bytes, stops at padding, and decodes the final unpadded group.
+-	clean := make([]byte, 0, len(encoded))
+-	for i := 0; i < len(encoded); i++ {
+-		c := encoded[i]
+-		if c == '=' {
+-			break
+-		}
+-		switch {
+-		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+' || c == '/':
+-			clean = append(clean, c)
+-		case c == '-':
+-			clean = append(clean, '+')
+-		case c == '_':
+-			clean = append(clean, '/')
+-		}
+-	}
+-	if len(clean)%4 == 1 {
+-		clean = clean[:len(clean)-1]
+-	}
+-	b, _ := base64.RawStdEncoding.DecodeString(string(clean))
+-	return string(b)
++	return string(nodeBase64(encoded))
+ }
+ 
+ // CP is the pattern match, measured on A4H (2026-09-23): * is any run, + any
+diff --git a/tools/gogen/go/abap/http_utility.go b/tools/gogen/go/abap/http_utility.go
+index 719b1a7..08e1bd7 100644
+--- a/tools/gogen/go/abap/http_utility.go
++++ b/tools/gogen/go/abap/http_utility.go
+@@ -1,5 +1,11 @@
+ package abap
+ 
++import (
++	"encoding/base64"
++
++	"osg/gogen/nodeutf8"
++)
++
+ // EncodeBase64 is cl_http_utility=>encode_base64: Buffer.from(text), its
+ // UTF-8 bytes, as base64 (open-abap-core's kernel lines; authenticate's
+ // Basic header). A system converts the text in its own code page first;
+@@ -7,3 +13,38 @@ package abap
+ func EncodeBase64(s *Session, unencoded string) string {
+ 	return EncodeXBase64(s, unencoded)
+ }
++
++// DecodeBase64 is cl_http_utility=>decode_base64, which open-abap-core
++// writes as Node's Buffer.from(encoded, "base64").toString(): the bytes
++// nodeBase64 decodes, read back as Node reads bytes -- UTF-8 with one
++// U+FFFD per maximal ill-formed subpart (nodeutf8.Decode). Not measured
++// on A4H; Node is the oracle.
++func DecodeBase64(s *Session, encoded string) string {
++	return nodeutf8.Decode(string(nodeBase64(encoded)))
++}
++
++// nodeBase64 is what Buffer.from(s, "base64") decodes: it accepts both
++// alphabets, ignores non-alphabet bytes, stops at padding, and decodes the
++// final unpadded group (a leftover of one character decodes to nothing).
++func nodeBase64(s string) []byte {
++	clean := make([]byte, 0, len(s))
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		if c == '=' {
++			break
++		}
++		switch {
++		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+' || c == '/':
++			clean = append(clean, c)
++		case c == '-':
++			clean = append(clean, '+')
++		case c == '_':
++			clean = append(clean, '/')
++		}
++	}
++	if len(clean)%4 == 1 {
++		clean = clean[:len(clean)-1]
++	}
++	b, _ := base64.RawStdEncoding.DecodeString(string(clean))
++	return b
++}
+diff --git a/tools/gogen/go/nodeutf8/nodeutf8.go b/tools/gogen/go/nodeutf8/nodeutf8.go
+new file mode 100644
+index 0000000..73039c8
+--- /dev/null
++++ b/tools/gogen/go/nodeutf8/nodeutf8.go
+@@ -0,0 +1,106 @@
++// Package nodeutf8 reads bytes as text the way Node does.
++package nodeutf8
++
++import "strings"
++
++// runeError is the replacement Node puts where bytes are not UTF-8.
++const runeError = '\uFFFD'
++
++// Decode interprets the raw bytes of b as UTF-8 text with Node's
++// replacements for what is not UTF-8 (V8's Buffer.prototype.toString,
++// probed 2026-12-24): a well-formed sequence becomes its code point; an
++// ill-formed one becomes one U+FFFD per maximal subpart -- the lead byte
++// with the valid continuation bytes in front of the first bad one -- and
++// the reading resumes at the bad byte. E0, ED, F0 and F4 restrict the
++// second byte (A0..BF, 80..9F, 90..BF, 80..8F), which is what keeps
++// overlongs, surrogates (ED A0..ED BF) and code points above U+10FFFF
++// ill-formed. Go's own conversion is not this: it replaces every invalid
++// byte, where Node replaces one subpart.
++func Decode(b string) string {
++	if asciiOnly(b) {
++		return b
++	}
++	var sb strings.Builder
++	sb.Grow(len(b))
++	for i := 0; i < len(b); {
++		c := b[i]
++		switch {
++		case c < 0x80:
++			sb.WriteByte(c)
++			i++
++		case c < 0xC2: // 80..C1: never a lead
++			sb.WriteRune(runeError)
++			i++
++		case c < 0xE0: // C2..DF: a lead and one continuation
++			if i+1 < len(b) && cont(b[i+1]) {
++				sb.WriteRune(rune(c&0x1F)<<6 | rune(b[i+1]&0x3F))
++				i += 2
++			} else {
++				sb.WriteRune(runeError)
++				i++
++			}
++		case c < 0xF0: // E0..EF: a lead and two continuations
++			lo, hi := second(c)
++			switch {
++			case i+1 >= len(b) || b[i+1] < lo || b[i+1] > hi:
++				sb.WriteRune(runeError) // the lead alone is the subpart
++				i++
++			case i+2 >= len(b) || !cont(b[i+2]):
++				sb.WriteRune(runeError) // lead and good second are the subpart
++				i += 2
++			default:
++				sb.WriteRune(rune(c&0xF)<<12 | rune(b[i+1]&0x3F)<<6 | rune(b[i+2]&0x3F))
++				i += 3
++			}
++		case c <= 0xF4: // F0..F4: a lead and three continuations
++			lo, hi := second(c)
++			switch {
++			case i+1 >= len(b) || b[i+1] < lo || b[i+1] > hi:
++				sb.WriteRune(runeError)
++				i++
++			case i+2 >= len(b) || !cont(b[i+2]):
++				sb.WriteRune(runeError)
++				i += 2
++			case i+3 >= len(b) || !cont(b[i+3]):
++				sb.WriteRune(runeError)
++				i += 3
++			default:
++				sb.WriteRune(rune(c&7)<<18 | rune(b[i+1]&0x3F)<<12 | rune(b[i+2]&0x3F)<<6 | rune(b[i+3]&0x3F))
++				i += 4
++			}
++		default: // F5..FF: never a lead
++			sb.WriteRune(runeError)
++			i++
++		}
++	}
++	return sb.String()
++}
++
++// cont is a continuation byte, 80..BF.
++func cont(c byte) bool { return c&0xC0 == 0x80 }
++
++// second is the range the byte after a lead may take: E0 excludes the
++// overlongs of the two-byte form, ED the surrogates, F0 the overlongs of
++// the four-byte form, F4 the code points above U+10FFFF.
++func second(c byte) (lo, hi byte) {
++	switch c {
++	case 0xE0:
++		return 0xA0, 0xBF
++	case 0xED:
++		return 0x80, 0x9F
++	case 0xF0:
++		return 0x90, 0xBF
++	case 0xF4:
++		return 0x80, 0x8F
++	}
++	return 0x80, 0xBF
++}
++
++func asciiOnly(b string) bool {
++	for i := 0; i < len(b); i++ {
++		if b[i] >= 0x80 {
++			return false
++		}
++	}
++	return true
++}
+diff --git a/tools/gogen/go/nodeutf8/nodeutf8_test.go b/tools/gogen/go/nodeutf8/nodeutf8_test.go
+new file mode 100644
+index 0000000..f38c6d7
+--- /dev/null
++++ b/tools/gogen/go/nodeutf8/nodeutf8_test.go
+@@ -0,0 +1,381 @@
++package nodeutf8
++
++import (
++	"encoding/hex"
++	"testing"
++)
++
++// The corpus is Node's own answer for each input: Buffer.from(bytes).toString(),
++// read back as hex, 2026-12-24. The first rows are the structured edges
++// (invalid leads, overlongs, surrogates, truncated sequences, valid text
++// around them); the rest are a seeded fuzz over lead/continuation mixes.
++func TestDecodeMatchesNode(t *testing.T) {
++	for _, tc := range []struct{ in, want string }{
++		{"", ""},
++		{"41", "41"},
++		{"00", "00"},
++		{"7f", "7f"},
++		{"80", "efbfbd"},
++		{"bf", "efbfbd"},
++		{"c1", "efbfbd"},
++		{"c080", "efbfbdefbfbd"},
++		{"c1bf", "efbfbdefbfbd"},
++		{"c2", "efbfbd"},
++		{"c241", "efbfbd41"},
++		{"c280", "c280"},
++		{"dfbf", "dfbf"},
++		{"df", "efbfbd"},
++		{"df40", "efbfbd40"},
++		{"e041", "efbfbd41"},
++		{"e08030", "efbfbdefbfbd30"},
++		{"e09fbf", "efbfbdefbfbdefbfbd"},
++		{"e0a0", "efbfbd"},
++		{"e0a080", "e0a080"},
++		{"e141", "efbfbd41"},
++		{"e180", "efbfbd"},
++		{"e228a1", "efbfbd28efbfbd"},
++		{"e282", "efbfbd"},
++		{"e28241", "efbfbd41"},
++		{"e282ac", "e282ac"},
++		{"ed8080", "ed8080"},
++		{"ed9fbf", "ed9fbf"},
++		{"ed9f", "efbfbd"},
++		{"eda080", "efbfbdefbfbdefbfbd"},
++		{"edbfbf", "efbfbdefbfbdefbfbd"},
++		{"ed9f41", "efbfbd41"},
++		{"ee8080", "ee8080"},
++		{"efbfbf", "efbfbf"},
++		{"efbfbd", "efbfbd"},
++		{"f041", "efbfbd41"},
++		{"f08fbfbf", "efbfbdefbfbdefbfbdefbfbd"},
++		{"f09080", "efbfbd"},
++		{"f0908041", "efbfbd41"},
++		{"f0904180", "efbfbd41efbfbd"},
++		{"f09f9880", "f09f9880"},
++		{"f48fbfbf", "f48fbfbf"},
++		{"f4908080", "efbfbdefbfbdefbfbdefbfbd"},
++		{"f5", "efbfbd"},
++		{"f5808080", "efbfbdefbfbdefbfbdefbfbd"},
++		{"f8", "efbfbd"},
++		{"fe", "efbfbd"},
++		{"ff", "efbfbd"},
++		{"41c3a942e282ac43", "41c3a942e282ac43"},
++		{"c3", "efbfbd"},
++		{"c328", "efbfbd28"},
++		{"e282aceda08041", "e282acefbfbdefbfbdefbfbd41"},
++		{"00c00040", "00efbfbd0040"},
++		{"00", "00"},
++		{"e0c00000c0", "efbfbdefbfbd0000efbfbd"},
++		{"e0c0e040e0", "efbfbdefbfbdefbfbd40efbfbd"},
++		{"800000c0e00040c000", "efbfbd0000efbfbdefbfbd0040efbfbd00"},
++		{"00", "00"},
++		{"00e0c040c0e0e0e0b8", "00efbfbdefbfbd40efbfbdefbfbdefbfbdefbfbd"},
++		{"80", "efbfbd"},
++		{"c000b880c0", "efbfbd00efbfbdefbfbdefbfbd"},
++		{"00", "00"},
++		{"00", "00"},
++		{"e0c0e04080400000e0", "efbfbdefbfbdefbfbd40efbfbd400000efbfbd"},
++		{"e040c0e0c000f8e000", "efbfbd40efbfbdefbfbdefbfbd00efbfbdefbfbd00"},
++		{"80", "efbfbd"},
++		{"80004000e0", "efbfbd004000efbfbd"},
++		{"00e00080e080c040c0", "00efbfbd00efbfbdefbfbdefbfbdefbfbd40efbfbd"},
++		{"3840c00000e0e00000", "3840efbfbd0000efbfbdefbfbd0000"},
++		{"40c0e0e0c0c080c0c0", "40efbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"38e040f800", "38efbfbd40efbfbd00"},
++		{"80c000e0c0", "efbfbdefbfbd00efbfbdefbfbd"},
++		{"80", "efbfbd"},
++		{"00a080e08080e040c0", "00efbfbdefbfbdefbfbdefbfbdefbfbdefbfbd40efbfbd"},
++		{"e0", "efbfbd"},
++		{"000080c080e04040c0", "0000efbfbdefbfbdefbfbdefbfbd4040efbfbd"},
++		{"8080c04000e0400000", "efbfbdefbfbdefbfbd4000efbfbd400000"},
++		{"c0e0c0e000e00080e0", "efbfbdefbfbdefbfbdefbfbd00efbfbd00efbfbdefbfbd"},
++		{"80", "efbfbd"},
++		{"e080800080", "efbfbdefbfbdefbfbd00efbfbd"},
++		{"b8", "efbfbd"},
++		{"00c0e0e080", "00efbfbdefbfbdefbfbdefbfbd"},
++		{"80e000c000", "efbfbdefbfbd00efbfbd00"},
++		{"e000e00000", "efbfbd00efbfbd0000"},
++		{"0000e08000000000c0", "0000efbfbdefbfbd00000000efbfbd"},
++		{"c0", "efbfbd"},
++		{"c0", "efbfbd"},
++		{"80", "efbfbd"},
++		{"004000c000", "004000efbfbd00"},
++		{"e080e0c000", "efbfbdefbfbdefbfbdefbfbd00"},
++		{"0000c0c080", "0000efbfbdefbfbdefbfbd"},
++		{"00", "00"},
++		{"0000400000800080c0", "0000400000efbfbd00efbfbdefbfbd"},
++		{"8080e00000e08080e0", "efbfbdefbfbdefbfbd0000efbfbdefbfbdefbfbdefbfbd"},
++		{"e0", "efbfbd"},
++		{"c000e0e000404039c0", "efbfbd00efbfbdefbfbd00404039efbfbd"},
++		{"e0800000e000c080c0", "efbfbdefbfbd0000efbfbd00efbfbdefbfbdefbfbd"},
++		{"80", "efbfbd"},
++		{"f8", "efbfbd"},
++		{"c0004080c0c080e0c0", "efbfbd0040efbfbdefbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"c0c000e080004000c0", "efbfbdefbfbd00efbfbdefbfbd004000efbfbd"},
++		{"8080388080", "efbfbdefbfbd38efbfbdefbfbd"},
++		{"008040400080e04000", "00efbfbd404000efbfbdefbfbd4000"},
++		{"8000c0c000e0004080", "efbfbd00efbfbdefbfbd00efbfbd0040efbfbd"},
++		{"0000c0c080c0008000", "0000efbfbdefbfbdefbfbdefbfbd00efbfbd00"},
++		{"80e0e08000", "efbfbdefbfbdefbfbdefbfbd00"},
++		{"40e0808000e04000c0", "40efbfbdefbfbdefbfbd00efbfbd4000efbfbd"},
++		{"40", "40"},
++		{"8000d0000080000080", "efbfbd00efbfbd0000efbfbd0000efbfbd"},
++		{"e08080400080800000", "efbfbdefbfbdefbfbd4000efbfbdefbfbd0000"},
++		{"e000e0004040e0c0e0", "efbfbd00efbfbd004040efbfbdefbfbdefbfbd"},
++		{"00e00080e0", "00efbfbd00efbfbdefbfbd"},
++		{"40408080e0", "4040efbfbdefbfbdefbfbd"},
++		{"40e0f8f9c0", "40efbfbdefbfbdefbfbdefbfbd"},
++		{"00c0c0e000", "00efbfbdefbfbdefbfbd00"},
++		{"00804000c0", "00efbfbd4000efbfbd"},
++		{"e000e0c000", "efbfbd00efbfbdefbfbd00"},
++		{"e000008000", "efbfbd0000efbfbd00"},
++		{"00", "00"},
++		{"c0", "efbfbd"},
++		{"80", "efbfbd"},
++		{"0078c000c0", "0078efbfbd00efbfbd"},
++		{"38000080c0", "380000efbfbdefbfbd"},
++		{"80808000c080e0c0f8", "efbfbdefbfbdefbfbd00efbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"e0", "efbfbd"},
++		{"c000c00080", "efbfbd00efbfbd00efbfbd"},
++		{"8000c00000", "efbfbd00efbfbd0000"},
++		{"0080c000c0", "00efbfbdefbfbd00efbfbd"},
++		{"c00000e0e00000c000", "efbfbd0000efbfbdefbfbd0000efbfbd00"},
++		{"0000e0e04080404000", "0000efbfbdefbfbd40efbfbd404000"},
++		{"40000000e000c000c0", "40000000efbfbd00efbfbd00efbfbd"},
++		{"e0", "efbfbd"},
++		{"0040e00040", "0040efbfbd0040"},
++		{"00", "00"},
++		{"e00000c000", "efbfbd0000efbfbd00"},
++		{"008000c040e00040c0", "00efbfbd00efbfbd40efbfbd0040efbfbd"},
++		{"e0", "efbfbd"},
++		{"00", "00"},
++		{"c0c0c000e0e0e0c000", "efbfbdefbfbdefbfbd00efbfbdefbfbdefbfbdefbfbd00"},
++		{"80", "efbfbd"},
++		{"00", "00"},
++		{"00f9e0404080008080", "00efbfbdefbfbd4040efbfbd00efbfbdefbfbd"},
++		{"c0", "efbfbd"},
++		{"e080800080c0c0e000", "efbfbdefbfbdefbfbd00efbfbdefbfbdefbfbdefbfbd00"},
++		{"000000c000", "000000efbfbd00"},
++		{"00c0c000c0", "00efbfbdefbfbd00efbfbd"},
++		{"80", "efbfbd"},
++		{"00", "00"},
++		{"0080c000c0", "00efbfbdefbfbd00efbfbd"},
++		{"8080400000c0e080c0", "efbfbdefbfbd400000efbfbdefbfbdefbfbdefbfbd"},
++		{"e0", "efbfbd"},
++		{"80", "efbfbd"},
++		{"e000c00000c0808040", "efbfbd00efbfbd0000efbfbdefbfbdefbfbd40"},
++		{"e08000c000", "efbfbdefbfbd00efbfbd00"},
++		{"80c080c00000c080c0", "efbfbdefbfbdefbfbdefbfbd0000efbfbdefbfbdefbfbd"},
++		{"c0", "efbfbd"},
++		{"80", "efbfbd"},
++		{"c00000e040", "efbfbd0000efbfbd40"},
++		{"e0", "efbfbd"},
++		{"00e000e04000d00000", "00efbfbd00efbfbd4000efbfbd0000"},
++		{"80b98080e0", "efbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"e0e000e0e0", "efbfbdefbfbd00efbfbdefbfbd"},
++		{"404000c080", "404000efbfbdefbfbd"},
++		{"b8c0e0c000800080c0", "efbfbdefbfbdefbfbdefbfbd00efbfbd00efbfbdefbfbd"},
++		{"0000e00040", "0000efbfbd0040"},
++		{"00c00000e0", "00efbfbd0000efbfbd"},
++		{"80e08080c0", "efbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"00", "00"},
++		{"c080c0c0e0", "efbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"c0", "efbfbd"},
++		{"c0", "efbfbd"},
++		{"80", "efbfbd"},
++		{"c0e0000080", "efbfbdefbfbd0000efbfbd"},
++		{"8040c0e0e0", "efbfbd40efbfbdefbfbdefbfbd"},
++		{"004080e0c0c0008080", "0040efbfbdefbfbdefbfbdefbfbd00efbfbdefbfbd"},
++		{"00", "00"},
++		{"00c0c038e0000000e0", "00efbfbdefbfbd38efbfbd000000efbfbd"},
++		{"0000c0b880", "0000efbfbdefbfbdefbfbd"},
++		{"40e000c00080c000c0", "40efbfbd00efbfbd00efbfbdefbfbd00efbfbd"},
++		{"00e0000078", "00efbfbd000078"},
++		{"8080008000c0388080", "efbfbdefbfbd00efbfbd00efbfbd38efbfbdefbfbd"},
++		{"80", "efbfbd"},
++		{"00", "00"},
++		{"0000408000b8e0e080", "000040efbfbd00efbfbdefbfbdefbfbdefbfbd"},
++		{"8040c00080", "efbfbd40efbfbd00efbfbd"},
++		{"00", "00"},
++		{"0080c0e0c0", "00efbfbdefbfbdefbfbdefbfbd"},
++		{"0080e00000", "00efbfbdefbfbd0000"},
++		{"00", "00"},
++		{"e0c000000000e000b8", "efbfbdefbfbd00000000efbfbd00efbfbd"},
++		{"00", "00"},
++		{"80c0e0e00080000080", "efbfbdefbfbdefbfbdefbfbd00efbfbd0000efbfbd"},
++		{"00e0400000", "00efbfbd400000"},
++		{"0000800000e0008080", "0000efbfbd0000efbfbd00efbfbdefbfbd"},
++		{"80c00080c0", "efbfbdefbfbd00efbfbdefbfbd"},
++		{"400000e000", "400000efbfbd00"},
++		{"0000000040", "0000000040"},
++		{"e0c04000e04000e080", "efbfbdefbfbd4000efbfbd4000efbfbdefbfbd"},
++		{"c0", "efbfbd"},
++		{"00", "00"},
++		{"80c0008000808000c0", "efbfbdefbfbd00efbfbd00efbfbdefbfbd00efbfbd"},
++		{"c080e000c0b800c0e0", "efbfbdefbfbdefbfbd00efbfbdefbfbd00efbfbdefbfbd"},
++		{"c0c0e040e0", "efbfbdefbfbdefbfbd40efbfbd"},
++		{"e000c080e04080c000", "efbfbd00efbfbdefbfbdefbfbd40efbfbdefbfbd00"},
++		{"00", "00"},
++		{"0080000080", "00efbfbd0000efbfbd"},
++		{"e0e0804080", "efbfbdefbfbdefbfbd40efbfbd"},
++		{"00", "00"},
++		{"40", "40"},
++		{"e0", "efbfbd"},
++		{"e080c080c0e00000c0", "efbfbdefbfbdefbfbdefbfbdefbfbdefbfbd0000efbfbd"},
++		{"80c080e0c0c0c08000", "efbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbd00"},
++		{"80e080e000", "efbfbdefbfbdefbfbdefbfbd00"},
++		{"e0", "efbfbd"},
++		{"60e0e00000", "60efbfbdefbfbd0000"},
++		{"00", "00"},
++		{"e0", "efbfbd"},
++		{"00", "00"},
++		{"c0", "efbfbd"},
++		{"0080e00000", "00efbfbdefbfbd0000"},
++		{"c000c0e0e0", "efbfbd00efbfbdefbfbdefbfbd"},
++		{"38", "38"},
++		{"c080000040", "efbfbdefbfbd000040"},
++		{"e000c0c00000f8c040", "efbfbd00efbfbdefbfbd0000efbfbdefbfbd40"},
++		{"c000000080", "efbfbd000000efbfbd"},
++		{"e0e0e0e0e000c000c0", "efbfbdefbfbdefbfbdefbfbdefbfbd00efbfbd00efbfbd"},
++		{"e0", "efbfbd"},
++		{"0000e0c0c000e00000", "0000efbfbdefbfbdefbfbd00efbfbd0000"},
++		{"404000e000", "404000efbfbd00"},
++		{"00e000000000008080", "00efbfbd0000000000efbfbdefbfbd"},
++		{"e0", "efbfbd"},
++		{"00c0c00080", "00efbfbdefbfbd00efbfbd"},
++		{"00", "00"},
++		{"80", "efbfbd"},
++		{"c0", "efbfbd"},
++		{"8000400000", "efbfbd00400000"},
++		{"e000e0c000", "efbfbd00efbfbdefbfbd00"},
++		{"c0", "efbfbd"},
++		{"e0", "efbfbd"},
++		{"e0e080c000", "efbfbdefbfbdefbfbdefbfbd00"},
++		{"b8c0000040808000c0", "efbfbdefbfbd000040efbfbdefbfbd00efbfbd"},
++		{"00c0e0c000", "00efbfbdefbfbdefbfbd00"},
++		{"00e000e04000800000", "00efbfbd00efbfbd4000efbfbd0000"},
++		{"408080e0e0", "40efbfbdefbfbdefbfbdefbfbd"},
++		{"e0e0c000c000004040", "efbfbdefbfbdefbfbd00efbfbd00004040"},
++		{"e080e080e0", "efbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"8000c000c0c060e0c0", "efbfbd00efbfbd00efbfbdefbfbd60efbfbdefbfbd"},
++		{"c0e0c0c0000080c0c0", "efbfbdefbfbdefbfbdefbfbd0000efbfbdefbfbdefbfbd"},
++		{"00", "00"},
++		{"c0e00000e040c00000", "efbfbdefbfbd0000efbfbd40efbfbd0000"},
++		{"f8", "efbfbd"},
++		{"00e000b8e0", "00efbfbd00efbfbdefbfbd"},
++		{"000000b8e0", "000000efbfbdefbfbd"},
++		{"e00080c080", "efbfbd00efbfbdefbfbdefbfbd"},
++		{"c04000e040", "efbfbd4000efbfbd40"},
++		{"e0c0800000c08000c0", "efbfbdefbfbdefbfbd0000efbfbdefbfbd00efbfbd"},
++		{"c03900e080", "efbfbd3900efbfbdefbfbd"},
++		{"e0e0004000e080c0f9", "efbfbdefbfbd004000efbfbdefbfbdefbfbdefbfbd"},
++		{"00", "00"},
++		{"e0380080c0", "efbfbd3800efbfbdefbfbd"},
++		{"40", "40"},
++		{"f8", "efbfbd"},
++		{"c0e0f8e000000000f8", "efbfbdefbfbdefbfbdefbfbd00000000efbfbd"},
++		{"0000e000c0c0e00000", "0000efbfbd00efbfbdefbfbdefbfbd0000"},
++		{"00", "00"},
++		{"400080e000c000c0b8", "4000efbfbdefbfbd00efbfbd00efbfbdefbfbd"},
++		{"e0", "efbfbd"},
++		{"8040c00000", "efbfbd40efbfbd0000"},
++		{"008000e000", "00efbfbd00efbfbd00"},
++		{"0038e080c0", "0038efbfbdefbfbdefbfbd"},
++		{"40", "40"},
++		{"c00080e0e0", "efbfbd00efbfbdefbfbdefbfbd"},
++		{"40", "40"},
++		{"c080c080c0", "efbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"e0", "efbfbd"},
++		{"40", "40"},
++		{"c0", "efbfbd"},
++		{"00", "00"},
++		{"004000e000", "004000efbfbd00"},
++		{"008000008000808000", "00efbfbd0000efbfbd00efbfbdefbfbd00"},
++		{"c00080e000", "efbfbd00efbfbdefbfbd00"},
++		{"c080e00040", "efbfbdefbfbdefbfbd0040"},
++		{"e0e0e0e0c0", "efbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"00c0f8e000", "00efbfbdefbfbdefbfbd00"},
++		{"4000000000", "4000000000"},
++		{"80", "efbfbd"},
++		{"004080c000c0", "0040efbfbdefbfbd00efbfbd"},
++		{"c080008080", "efbfbdefbfbd00efbfbdefbfbd"},
++		{"c0", "efbfbd"},
++		{"c080e0e080", "efbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"00", "00"},
++		{"e000e00080e0e0e000", "efbfbd00efbfbd00efbfbdefbfbdefbfbdefbfbd00"},
++		{"8000800000c080e0e0", "efbfbd00efbfbd0000efbfbdefbfbdefbfbdefbfbd"},
++		{"e080c0c0c000e080c0", "efbfbdefbfbdefbfbdefbfbdefbfbd00efbfbdefbfbdefbfbd"},
++		{"e0", "efbfbd"},
++		{"e0", "efbfbd"},
++		{"00c0e00080", "00efbfbdefbfbd00efbfbd"},
++		{"c0c0e000e0", "efbfbdefbfbdefbfbd00efbfbd"},
++		{"c0e0c08000", "efbfbdefbfbdefbfbdefbfbd00"},
++		{"0000c0c00000000040", "0000efbfbdefbfbd0000000040"},
++		{"c0", "efbfbd"},
++		{"0000c08000", "0000efbfbdefbfbd00"},
++		{"80e080f880c0c00080", "efbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbd00efbfbd"},
++		{"00f800e080", "00efbfbd00efbfbdefbfbd"},
++		{"00000080e000c0c080", "000000efbfbdefbfbd00efbfbdefbfbdefbfbd"},
++		{"408000c000", "40efbfbd00efbfbd00"},
++		{"00", "00"},
++		{"e0e0e000e00038c000", "efbfbdefbfbdefbfbd00efbfbd0038efbfbd00"},
++		{"00e000e0e0", "00efbfbd00efbfbdefbfbd"},
++		{"80", "efbfbd"},
++		{"0000c0f800e0e080e0", "0000efbfbdefbfbd00efbfbdefbfbdefbfbdefbfbd"},
++		{"800000c0c0", "efbfbd0000efbfbdefbfbd"},
++		{"e0", "efbfbd"},
++		{"e04000c0008000c0e0", "efbfbd4000efbfbd00efbfbd00efbfbdefbfbd"},
++		{"0000000000", "0000000000"},
++		{"e0808040c0", "efbfbdefbfbdefbfbd40efbfbd"},
++		{"e080c080f8e0c08080", "efbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"38", "38"},
++		{"00", "00"},
++		{"e0c000b8c0", "efbfbdefbfbd00efbfbdefbfbd"},
++		{"c0c080c000", "efbfbdefbfbdefbfbdefbfbd00"},
++		{"e080c0c0e0c0c0c080", "efbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"0000c0c0c0000080c0", "0000efbfbdefbfbdefbfbd0000efbfbdefbfbd"},
++		{"00", "00"},
++		{"40", "40"},
++		{"40", "40"},
++		{"80", "efbfbd"},
++		{"e040c000e0c0c0c0e0", "efbfbd40efbfbd00efbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"8000c0e0e0", "efbfbd00efbfbdefbfbdefbfbd"},
++		{"80", "efbfbd"},
++		{"0040e00000", "0040efbfbd0000"},
++		{"00", "00"},
++		{"00", "00"},
++		{"e000c0804000c0e080", "efbfbd00efbfbdefbfbd4000efbfbdefbfbdefbfbd"},
++		{"e0", "efbfbd"},
++		{"c080c0e000800080c0", "efbfbdefbfbdefbfbdefbfbd00efbfbd00efbfbdefbfbd"},
++		{"0000c0c0e0", "0000efbfbdefbfbdefbfbd"},
++		{"c0f8c00000", "efbfbdefbfbdefbfbd0000"},
++		{"00", "00"},
++		{"80408000e000803800", "efbfbd40efbfbd00efbfbd00efbfbd3800"},
++		{"40e080c080", "40efbfbdefbfbdefbfbdefbfbd"},
++		{"f8c0c0c0c0", "efbfbdefbfbdefbfbdefbfbdefbfbd"},
++		{"00c0804039", "00efbfbdefbfbd4039"},
++		{"00", "00"},
++		{"0000000000c0408080", "0000000000efbfbd40efbfbdefbfbd"},
++		{"40", "40"},
++		{"c0", "efbfbd"},
++		{"e0", "efbfbd"},
++		{"e0", "efbfbd"},
++		{"00f90000e0", "00efbfbd0000efbfbd"},
++		{"e0e0c0e000e0c00000", "efbfbdefbfbdefbfbdefbfbd00efbfbdefbfbd0000"},
++		{"e000e0e038c0008000", "efbfbd00efbfbdefbfbd38efbfbd00efbfbd00"},
++	} {
++		got := hex.EncodeToString([]byte(Decode(string(mustHex(t, tc.in)))))
++		if got != tc.want {
++			t.Errorf("Decode(%s) = %s, want %s", tc.in, got, tc.want)
++		}
++	}
++}
++
++func mustHex(t *testing.T, s string) []byte {
++	t.Helper()
++	b, err := hex.DecodeString(s)
++	if err != nil {
++		t.Fatalf("bad hex %q: %v", s, err)
++	}
++	return b
++}
+diff --git a/tools/gogen/semantics.mjs b/tools/gogen/semantics.mjs
+index 2726ba6..dec4de9 100644
+--- a/tools/gogen/semantics.mjs
++++ b/tools/gogen/semantics.mjs
+@@ -273,6 +273,13 @@ const EXPECT = {
+   // stays initial; tables compare row by row in order, c without blanks
+   ZCL_GOGEN_T_CORR: "[ab/0007/][abcdef/1234/] empty:0 copy:eq changed:ne shorter:ne reversed:ne blanks:eq wide:ne",
+   ZCL_GOGEN_T_B64: {Go: "b1:/w== b2://4= b3:+/+/ b0:[]", JS: "ERROR NOT_COMPILED in abap.EncodeXBase64: a host function of the Go runtime"},
++  // cl_http_utility=>decode_base64, Node's Buffer.from(encoded, "base64").toString()
++  // (probed 2026-12-24, not measured on A4H): padded and unpadded are the
++  // same text, standard and URL-safe the same bytes, multibyte text with
++  // strlen counting its characters, and Node's U+FFFD where the bytes are
++  // not UTF-8, text around them kept
++  ZCL_GOGEN_T_B64TEXT: {Go: "é/é/1/1/€/1/😀/2/same/\uFFFD\uFFFD/\uFFFD\uFFFD\uFFFD/\uFFFD/A\uFFFD\uFFFDB/\uFFFDA/héllo € 😀",
++    JS: "ERROR NOT_COMPILED in abap.DecodeBase64: a host function of the Go runtime"},
+   // SHIFT s RIGHT DELETING TRAILING mask on a string: the length stays, the
+   // masked tail goes and blanks come in on the left; a blank stops it
+   // (A4H 2026-09-23, $batch parts end their body this way)
+diff --git a/tools/gogen/testdata/zcl_gogen_t_b64text.clas.abap b/tools/gogen/testdata/zcl_gogen_t_b64text.clas.abap
+new file mode 100644
+index 0000000..0a2edb5
+--- /dev/null
++++ b/tools/gogen/testdata/zcl_gogen_t_b64text.clas.abap
+@@ -0,0 +1,36 @@
++CLASS zcl_gogen_t_b64text DEFINITION PUBLIC FINAL CREATE PUBLIC.
++  PUBLIC SECTION.
++    CLASS-METHODS run RETURNING VALUE(rv) TYPE string.
++ENDCLASS.
++
++CLASS zcl_gogen_t_b64text IMPLEMENTATION.
++  METHOD run.
++    DATA lv TYPE string.
++    DATA lo TYPE string.
++    " padded and unpadded are the same text, strlen counts characters
++    lv = cl_http_utility=>decode_base64( 'w6k=' ).
++    lo = cl_http_utility=>decode_base64( 'w6k' ).
++    rv = |{ lv }/{ lo }/{ strlen( lv ) }/{ strlen( lo ) }|.
++    " multibyte text: one character, and a surrogate pair
++    lv = cl_http_utility=>decode_base64( '4oKs' ).
++    lo = cl_http_utility=>decode_base64( '8J+YgA==' ).
++    rv = |{ rv }/{ lv }/{ strlen( lv ) }/{ lo }/{ strlen( lo ) }|.
++    " standard and URL-safe alphabets give the same bytes
++    lv = cl_http_utility=>decode_base64( '+/8=' ).
++    lo = cl_http_utility=>decode_base64( '-_8=' ).
++    IF lv = lo.
++      rv = |{ rv }/same|.
++    ELSE.
++      rv = |{ rv }/diff|.
++    ENDIF.
++    " what is not UTF-8: Node's replacements, text around them kept
++    lv = cl_http_utility=>decode_base64( 'wK8=' ).
++    lo = cl_http_utility=>decode_base64( '7aCA' ).
++    rv = |{ rv }/{ lv }/{ lo }/{ cl_http_utility=>decode_base64( '4oI=' ) }|.
++    rv = |{ rv }/{ cl_http_utility=>decode_base64( 'QcCvQg==' ) }/{ cl_http_utility=>decode_base64( '4oJB' ) }|.
++    " a round trip through encode_base64
++    lv = 'héllo € 😀'.
++    lo = cl_http_utility=>encode_base64( lv ).
++    rv = |{ rv }/{ cl_http_utility=>decode_base64( lo ) }|.
++  ENDMETHOD.
++ENDCLASS.
+\ No newline at end of file

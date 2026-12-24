@@ -1,0 +1,35 @@
+{
+  "status": "RESOLVED",
+  "f2p": [
+    {
+      "cmd": "(cd minzc && go test -count=1 ./pkg/nanz -run TestLogicalShortCircuit)",
+      "rc": 0
+    }
+  ],
+  "p2p": [
+    {
+      "cmd": "(cd minzc && go test -count=1 ./pkg/nanz -run \"^(TestParse|TestParseRoundtrip|TestOperatorOverloading)$\")",
+      "rc": 0
+    },
+    {
+      "cmd": "(cd minzc && go test -count=1 ./pkg/hir)",
+      "rc": 0
+    }
+  ],
+  "patch_lines": 965,
+  "task": "L3a-minz39",
+  "level": "L3",
+  "executor": "custom-qwen4-i7-claude",
+  "harness": "claude",
+  "provider": "custom",
+  "model": "qwen4-35b-a3b-ud-q4_k_xl",
+  "effort": "high",
+  "agent_exit": 0,
+  "duration_s": 4059,
+  "stop": "DONE",
+  "leak_suspect": false,
+  "harness_version": "2.1.288 (Claude Code)",
+  "net_policy": "open",
+  "protocol": "time-scaled-v1",
+  "internal_review_rounds": 0
+}

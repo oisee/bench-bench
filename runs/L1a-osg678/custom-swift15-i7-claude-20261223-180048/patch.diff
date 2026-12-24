@@ -1,0 +1,66 @@
+diff --git a/tools/sql-literals.mjs b/tools/sql-literals.mjs
+index 70787f8..611715f 100644
+--- a/tools/sql-literals.mjs
++++ b/tools/sql-literals.mjs
+@@ -24,9 +24,59 @@
+  *
+  *  An escaped quote (`''`) is left alone, and nothing outside a literal is
+  *  touched: a column name, a keyword and the spacing of the statement mean
+- *  what they meant. */
++ *  what they meant.
++ *
++ *  This is a scan, not the regex `'((?:[^']|'')*)'` it replaces: V8 saves a
++ *  backtracking point per repetition of that quantified alternation, so a
++ *  literal of a few million characters (a padded RAW, a captured string)
++ *  overflowed the stack. The scan keeps the regex's exact semantics: pairs
++ *  of quotes are data, a pair that runs to the end of the string leaves its
++ *  second quote to be read as the opening quote of the next fragment, a
++ *  quote with no closing one in what is left is ordinary text, and only
++ *  ordinary spaces at the end of a literal go. */
+ export function trimLiterals(sql) {
+-  return sql.replace(/'((?:[^']|'')*)'/g, (m, inner) => "'" + inner.replace(/ +$/, "") + "'");
++  const QUOTE = 39; // '
++  const SPACE = 32; // ' '
++  const len = sql.length;
++  let head = 0; // text consumed unchanged, up to here
++  let out = null; // built only once something is rewritten
++  let pos = 0;
++  while (pos < len) {
++    const open = sql.indexOf("'", pos);
++    if (open < 0) break;
++    // Greedy over the body: every run of non-quotes, and every '' pair.
++    let close = -1;
++    let lastPair = -1;
++    for (let j = open + 1; ; ) {
++      const q = sql.indexOf("'", j);
++      if (q < 0) break;
++      if (q + 1 < len && sql.charCodeAt(q + 1) === QUOTE) {
++        lastPair = q;
++        j = q + 2;
++      } else {
++        close = q;
++        break;
++      }
++    }
++    // A body ending in '' with nothing after it: the pair un-eats, so its
++    // first quote closes the literal and the second opens the next scan.
++    if (close < 0) close = lastPair;
++    if (close < 0) {
++      pos = open + 1; // no literal opens here; the quote is just text
++      continue;
++    }
++    let end = close; // 'end' = after the kept body, before the closing quote
++    while (end > open + 1 && sql.charCodeAt(end - 1) === SPACE) end--;
++    if (end !== close) {
++      if (out === null) out = sql.slice(0, open);
++      else out += sql.slice(head, open);
++      out += sql.slice(open, end) + "'";
++      head = close + 1;
++    }
++    pos = close + 1;
++  }
++  if (out === null) return sql;
++  return out + sql.slice(head);
+ }
+ 
+ /**

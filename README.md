@@ -9,8 +9,69 @@ brief, works alone in a sandbox under a time limit, and is graded by the PR's ow
 [live version](https://claude.ai/artifact/55YCFRr4r2C6hSLUE2sRXu) ([на русском](https://claude.ai/artifact/RJ9CyqqUJtiEj8Jy9zkmPm)) ·
 **Method:** [METHODOLOGY.md](METHODOLOGY.md) · **Data:** [data/](data/README.md)
 
+## TL;DR
+
+- **Best result: 6 of 6.** Opus and GLM-5.3, both in Claude Code, solved every task. The tasks are named L1a to L3b, from easiest to hardest.
+- **Best value in the cloud: 5 of 6.** Sol 6.1 took 30 minutes and about $2.30. Luna at its *xhigh* effort setting took 41 minutes and about $0.42.
+- **A home PC gets close: 5 of 6.** Swift 1.5, Qwen4-35B-A3B and Swift-Qwen4-35B-A3B each did it on two 16 GB gaming GPUs,
+  with time limits three to four times longer than in the cloud runs. In an earlier series Qwen4 solved 4.
+- **Fastest at home: Muse Glimmer 1.5 30B**, with 4 of 6 solved.
+- **The hardest task is L3b.** Opus, GLM-5.3 in Claude Code and one local model solved it in the runs shown here.
+- **Read small gaps with care.** Almost every result is a single run, so one task more or less can be luck.
+
+### Who solved what
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/solved-dark.svg">
+  <img alt="Grid: which of the six tasks each cloud and local agent solved" src="docs/img/solved-light.svg" width="860">
+</picture>
+
+The grid has the agents of the [full table](#results-baseline-round-1-plus-local-models-from-round-4) that tried at least four tasks.
+A stopped run is not counted as solved or failed. DSLab K224 also started L3b; that run was stopped and has no graded result, so it shows as not run.
+
+### How long it took
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/time-dark.svg">
+  <img alt="Bars: total time for the four tasks L1a, L1b, L2a and L3a" src="docs/img/time-light.svg" width="860">
+</picture>
+
+Real clock time. Cloud runs and the 96 GB GPU runs had limits of 30 to 60 minutes per task; some GLM-5.3 and Opus runs and one run of the
+96 GB model were graded at that limit.
+
+### What it costs
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/cost-dark.svg">
+  <img alt="Bars: list-price API cost of all six tasks" src="docs/img/cost-light.svg" width="860">
+</picture>
+
+### Local models: speed is not everything
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/speed-dark.svg">
+  <img alt="Three small bar charts: tokens per second, tokens written and model time for four local models" src="docs/img/speed-light.svg" width="860">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/smoke4-dark.svg">
+  <img alt="Bars: total time on the four SMOKE-4 ABAP tasks for local models on two kinds of home GPU" src="docs/img/smoke4-light.svg" width="860">
+</picture>
+
+A *drafter* is a small helper model that guesses the next few tokens; the number is how many it guesses at once.
+On the MI50, guessing 7 instead of 15 made Glimmer write 46% faster over these tasks.
+
+The charts are drawn from [data/](data/README.md) by `bin/readme-charts.py`. More findings: [Findings in detail](#findings-in-detail).
+
 ## News
 
+- **2026-12-24: three more local models solve 5 of 6 PR tasks** on the home PC (i7, 2× 16 GB GPUs, limits ×5, Claude Code 2.1.288 at
+  effort high, 262K context, subagents off, one run per task). [Swift 1.5](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF),
+  [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and [Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF)
+  each solved L1a, L1b, L2a, L2b and L3a and failed L3b. All three also solved SMOKE-4 4/4.
+  Details: [December: Swift 1.5, Qwen4 and Swift-Qwen4](#december-swift-15-qwen4-and-swift-qwen4-on-the-home-pc).
+- **2026-12-24: two cache leaks found in our sandbox.** An agent could see the host's Go caches, and one run copied an answer from there.
+  That run is not counted. See [Leaks through the Go caches](#leaks-through-the-go-caches).
 - **2026-12-23: two more local models on the home PC (PR-6).** i7 with 2× 16 GB GPUs, limits ×5, Claude Code 2.1.288 at
   effort high, 262K context, one run per task. **Mistral 5 Nano** (NemoChonk-Nano-95B-A7B, Strata engine, Compact pack,
   subagents on) solved L1a, L1b, L2a and L3a and failed L3b. Its L2b run was stopped at the run driver's 150-minute time box and
@@ -21,7 +82,7 @@ brief, works alone in a sandbox under a time limit, and is graded by the PR's ow
   Details: [December: Mistral 5 Nano and Muse Glimmer 1.5](#december-mistral-5-nano-and-muse-glimmer-15-on-the-home-pc).
 - **2026-12-23: native ABAP SMOKE-4 with local models** (the 4 ember-tier tasks, one run per task, Claude Code, egress allowlist,
   limits ×5). Muse Glimmer 1.5 solved 4/4 on i7 and 4/4 on a second home PC with an AMD Instinct MI50 32 GB (llama.cpp, subagents off).
-  Qwen4-35B-A3B UD-Q4_K_XL (Strata, i7) solved 4/4. Mistral 5 Nano Compact (Strata) solved 4/4 on the MI50 and 3/4 on i7;
+  Qwen4-35B-A3B UD-Q4_K_XL (Strata, i7) solved 4/4 (a December 9 run with subagents on; the charts use the December 24 run). Mistral 5 Nano Compact (Strata) solved 4/4 on the MI50 and 3/4 on i7;
   on i7, abapgit-l0-block-015 was stopped by the operator after 60 identical tool calls in a row and graded as failed.
   Its 2-bit UD-IQ2_XXS GGUF (llama.cpp, MI50) solved 3/4. Qwen3.6-35B-A3B Q4_K_M (llama.cpp, i7, effort xhigh) solved 3/4.
   Effort was high unless noted; subagents were on unless noted. With one run per task, these are not pass rates.
@@ -81,12 +142,12 @@ and `help.sap.com`, `rules.abaplint.org`, `abaplint.app`; `--no-internet` permit
 Custom endpoint, z.ai, Alibaba, Anthropic API and Azure keys stay outside the sandbox; Claude OAuth and
 ChatGPT logins still enter it. See [API keys and network isolation](#api-keys-and-network-isolation).
 
-## TL;DR
+## Findings in detail
 
 - **66 baseline runs + 3 pilot runs**, 6 tasks, 15 model + harness combinations, 8 models, 3 harnesses
   (Claude Code, Codex, Pi). One run per cell, so treat one-task differences as noise.
 - **Opus in Claude Code solved 6/6.** Sol 6.1 in Codex solved 5/6 in a quarter of the time, failing only the hardest task (L3b).
-  Luna xhigh in Codex also solved 5/6, failing the same task, for about $0.41 in total at list price versus about $2.30 for Sol.
+  Luna xhigh in Codex also solved 5/6, failing the same task, for about $0.42 in total at list price versus about $2.30 for Sol.
 - **The harness matters as much as the model.** The same GLM-5.3 solved 6/6 in Claude Code (3 only at the time limit), 5/6 in Pi and 4/6 in Codex.
 - **Cheap per token is not cheap per task.** GLM-5.3 in Claude Code burned 112M input tokens on the six tasks, about $32 at list price; Opus used 39M, about $18. Sol solved 5 tasks for about $2.30, and Luna in Codex costs cents per task.
 - **Hidden tests are not the whole truth.** A blind critic (Sol) found real bugs in three patches that pass the
@@ -114,6 +175,10 @@ ChatGPT logins still enter it. See [API keys and network isolation](#api-keys-an
   30B (llama.cpp) solved the same four with subagents off and failed L2b and L3b.
   On a server with one slot, Claude Code's background subagents made the main thread and the subagent evict each other's
   prompt cache; in Mistral's failed L2b run, 62% of the wall time went into re-reading prompts.
+- **Three local models at 5 of 6 (December 23–24), one run per task:** Swift 1.5, Qwen4-35B-A3B and Swift-Qwen4-35B-A3B on the same
+  home PC, with subagents off. All three solved L2b, which Muse Glimmer 1.5 failed under the same harness settings, and all three failed L3b.
+  Qwen4 generates about 104 tokens/s against Glimmer's 47, but wrote five times as many tokens on the eight tasks both solved, so
+  Glimmer finished them in less than half the time. The Swift fine-tune of Qwen4 wrote 38% fewer tokens than Qwen4 itself.
 - **A two-critic build loop did not help** in a 3-run pilot. It did not solve more tasks, and runs took 2–10× longer.
 
 ## Results (baseline, round 1, plus local models from round 4)
@@ -153,10 +218,13 @@ ChatGPT logins still enter it. See [API keys and network isolation](#api-keys-an
 | Muse Glimmer 30B Q4_K_XL + DFlash | Claude Code | 1/1 | 0 | **L1a** | 11 min | 2.0M | 18k | $0 local |
 | Nemotron 3.5 Lightning 30B-A3B UD-Q4_K_XL | Claude Code | 1/1 | 0 | **L1a** | 12 min | 5.6M | 52k | $0 local |
 | Ornith-1.5-35B-A3B Q4_K_M | Claude Code | 1/1 | 0 | **L1a** | 13 min | 1.7M | 46k | $0 local |
-| *Local, December 22–23, home PC (i7, 2× 16 GB GPUs), limits ×5, effort high, 262K context, one run per task:* | | | | | | | | |
+| *Local, December 22–24, home PC (i7, 2× 16 GB GPUs), limits ×5, effort high, 262K context, one run per task:* | | | | | | | | |
 | Mistral 5 Nano (NemoChonk-Nano-95B-A7B) Compact pack, Strata, subagents on | Claude Code | 4/5 | 0 | **L1a** **L1b** **L2a** **L3a** ~~L3b~~ (L2b stopped at the driver's time box at 150 min³) | 374 min | 85.9M | 366k | $0 local |
 | Mistral 5 Nano Ultra pack, Strata, subagents on | Claude Code | 1/1 | 0 | **L2b** (L3a stopped at the driver's time box at 180 min³; L3b cut short at 33 min⁴) | 359 min | 17.6M | 137k | $0 local |
 | Muse Glimmer 1.5 30B INT4 Q4_K + DFlash-2, llama.cpp, subagents off | Claude Code | 4/6 | 0 | **L1a** **L1b** **L2a** ~~L2b~~ **L3a** ~~L3b~~ | 114 min | 52.7M | 211k | $0 local |
+| Swift 1.5 (Qwen3.8-Flash-Next fine-tune) IQ3_S, Strata, subagents off | Claude Code | 5/6 | 0 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 240 min | 74.6M | 497k | $0 local |
+| Qwen4-35B-A3B UD-Q4_K_XL, Strata, subagents off | Claude Code | 5/6 | 0 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 184 min | 92.6M | 637k | $0 local |
+| Swift-Qwen4-35B-A3B Q4_K_XL, Strata, subagents off | Claude Code | 5/6 | 0 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 201 min | 60.7M | 453k | $0 local |
 
 *Solved* means all hidden acceptance tests (fail→pass) and regression tests (pass→pass) pass. A run stopped at
 the time limit is graded on whatever its working tree held at that moment; *at limit* counts those.
@@ -169,7 +237,8 @@ NVFP4, IQ4_XS and DSLab K224 are different compressed builds of the same model (
 The October 24–25 rows are described in [Smaller builds and small models](#smaller-builds-and-small-models-on-the-home-pc).
 For a row with a repeated task, its first run counts. ¹ In-sample: K192p-implant16's experts were selected on an L1b
 session. ² Stopped by the operator at 105 min after the agent had finished; graded on the tree at that moment.
-The December 22–23 rows are described in [December: Mistral 5 Nano and Muse Glimmer 1.5](#december-mistral-5-nano-and-muse-glimmer-15-on-the-home-pc).
+The December rows are described in [December: Mistral 5 Nano and Muse Glimmer 1.5](#december-mistral-5-nano-and-muse-glimmer-15-on-the-home-pc)
+and [December: Swift 1.5, Qwen4 and Swift-Qwen4](#december-swift-15-qwen4-and-swift-qwen4-on-the-home-pc).
 ³ Stopped by the run driver's own time box, which was shorter than the bench limit (150 min for L2b and 180 min for L3a,
 against 225 and 300 min), and graded on the tree at that moment: both failed the hidden test. Like other operator stops
 they are shown, not counted in *Solved*, but their time and tokens are in the totals; `stop = OPERATOR` in
@@ -348,6 +417,67 @@ also differ in whether **subagents** were on, so the rows are not a like-for-lik
 - **Load.** The PC also ran other people's jobs during these runs: median loadavg 3–20 per Mistral task (max 63),
   15.6 during the Glimmer runs (max 25.5). Times are wall clock.
 
+### December: Swift 1.5, Qwen4 and Swift-Qwen4 on the home PC
+
+December 23–24, on the same i7 PC, with the settings of the Muse Glimmer 1.5 runs: Claude Code 2.1.288 at effort high, a
+262,144-token server context, the same time box per task, subagents off, one slot, both GPUs. Each task ran once in this series.
+
+**Earlier runs of the same models** are not in the table or the charts, because the settings differed (subagents on; for Swift 1.5 also
+medium effort and a smaller context). Qwen4 solved 4 of 6 on first runs on December 9: L2b failed, then failed and was solved in two
+repeats, so over both series Qwen4 solved L2b in 2 of 4 runs. Swift 1.5 solved the same 5 of 6 on November 13.
+
+| Build | What it is |
+|---|---|
+| Swift 1.5 | [ukisai's fine-tune](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF) of Qwen3.8-Flash-Next, IQ3_S; Strata engine (a build of our own); part of the experts in RAM; MTP drafts. Its template has only low, medium and xhigh, so "high" became xhigh |
+| Qwen4 | [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) UD-Q4_K_XL; Strata 0.1.77; all experts in VRAM; MTP drafts |
+| Swift-Qwen4 | [ukisai's fine-tune](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF) of Qwen4-35B-A3B, Q4_K_XL; engine and settings as for Qwen4 |
+
+PR-6, minutes per task (~~failed~~):
+
+| Task | Muse Glimmer 1.5 | Swift 1.5 | Qwen4 | Swift-Qwen4 |
+|---|---|---|---|---|
+| L1a | 4.5 | 5.0 | 3.6 | 2.2 |
+| L1b | 12 | 29 | 23 | 13 |
+| L2a | 9.2 | 17 | 17 | 7.7 |
+| L2b | ~~29~~ | 39 | 33 | 24 |
+| L3a | 33 | 64 | 68 | 135 |
+| L3b | ~~26~~ | ~~86~~ | ~~41~~ | ~~20~~ |
+
+Eight tasks that all four solved (SMOKE-4 plus L1a, L1b, L2a and L3a):
+
+| | Muse Glimmer 1.5 | Swift 1.5 | Qwen4 | Swift-Qwen4 |
+|---|---|---|---|---|
+| Clock time | 81 min | 150 min | 176 min | 192 min |
+| Time the model worked, without the agent's own commands | 61 min | 123 min | 135 min | 84 min |
+| Requests | 463 | 528 | 929 | 597 |
+| Tokens written | 149k | 343k | 757k | 473k |
+| Generation speed, all ten tasks | 47 tokens/s | 56 tokens/s | 104 tokens/s | 103 tokens/s |
+
+- **Swift-Qwen4 on L3a took 135 minutes, but the model worked for only 31.** The rest was its own commands, mostly `sleep`
+  calls while a test it had started ran into its timeout.
+- **Load.** Other people's jobs ran on the PC during all Muse Glimmer 1.5 runs (median loadavg 15.6) and parts of the Swift 1.5 and
+  Qwen4 runs (median about 16–24 on some tasks);
+  it was quiet for Swift-Qwen4. The effect on the times was not measured, so part of Swift-Qwen4's lead over Qwen4 may come from that.
+  Token counts do not depend on it.
+- **SMOKE-4.** Per-task results are in [data/smoke4-local.csv](data/smoke4-local.csv). Mistral 5 Nano ran with subagents on, the others with them off.
+  Mistral 5 Nano Compact on i7 (3 of 4) is not in that file or the chart.
+- **Qwen4's L1b patch has 74,282 lines.** All but about 480 are one generated file of test data.
+
+### Leaks through the Go caches
+
+The sandbox shows the agent the host's Go module cache and Go build cache. We found on December 24 that both can hold answers.
+
+- **Module cache, SMOKE-4: one answer was copied.** On `abapgit-l0-line-018`, Qwen4 unpacked an abapGit archive that ships inside an
+  unrelated Go package and took the missing line from it. The grader's leak flags did not notice. The run is not counted. With both
+  caches hidden, Qwen4 solved the task again with a different fix, and that run is the one shown.
+- **Build cache, PR-6: no read found in the runs we checked.** It holds compiled code and a few test logs from earlier runs and grading, some of it related to the
+  hidden tests. We checked the recorded traffic of 50 local PR-6 runs from November 13 on, including every December run in the table, and found no read of it.
+  The check sees commands and their output, not what a script reads silently. The October local runs and the cloud runs were not checked.
+- **Not checked: the October native ABAP runs** (SMOKE, MEDIUM). They used a sandbox with the same caches.
+- **Not fixed in this repository yet.** `bin/sandbox.sh` here still shows both caches. Swift-Qwen4's SMOKE-4, Glimmer's
+  drafter-7 run on the MI50 and Qwen4's rerun used a patched local copy. The other December SMOKE-4 runs in the chart did not.
+  Three of them searched or read files in the module cache, but none opened the archive.
+
 ## The tasks
 
 | Task | Upstream PR | What the agent must do | Limit |
@@ -372,6 +502,7 @@ reviews/jury/       L1 jury reviews (critics saw test results)
 reviews/screen/     blind critic screening reviews (no test results)
 data/               flat CSV/JSON exports: runs, reviews, findings, critic screening, adjudication
 reports/            summary.html (self-contained report)
+docs/img/           README charts, drawn by bin/readme-charts.py
 bin/                sandbox, run, grade, review, export and report scripts
 matrix.yaml         executors and critics; prices.json list prices
 gateway/            LiteLLM bridge used to run Alibaba models through Codex

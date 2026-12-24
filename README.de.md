@@ -5,6 +5,30 @@ Ein reproduzierbarer Benchmark für Programmieragenten. Verglichen wird die Komb
 Agentenoberfläche (Claude Code, Codex oder Pi) und Reasoning-Aufwand. Der Agent arbeitet in einer Sandbox;
 verdeckte Tests bewerten das Ergebnis. Eigene Modelle lassen sich anschließen. Ein SAP-System ist nicht nötig.
 
+## Kurzfassung
+
+- **Bestes Ergebnis: 6 von 6 Aufgaben.** Opus und GLM-5.3, beide in Claude Code.
+- **Bestes Preis-Leistungs-Verhältnis in der Cloud: 5 von 6.** Sol 6.1 in 30 Minuten für etwa 2,30 $, Luna xhigh in 41 Minuten für etwa 0,42 $.
+- **Ein Heim-PC kommt nah heran: 5 von 6.** Swift 1.5, Qwen4-35B-A3B und Swift-Qwen4-35B-A3B auf zwei Gaming-Grafikkarten mit je 16 GB, mit drei- bis viermal so langen Zeitlimits wie in den Cloud-Läufen. In einer früheren Serie löste Qwen4 nur 4.
+- **Zu Hause am schnellsten: Muse Glimmer 1.5 30B** mit 4 von 6 gelösten Aufgaben.
+- **Fast alle Ergebnisse stammen aus einem einzigen Lauf,** eine Aufgabe Unterschied kann also Zufall sein.
+
+Wer was gelöst hat: grün = gelöst, rot = nicht gelöst, grau = vor dem Limit gestoppt, Strich = nicht gelaufen.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/solved-dark.svg">
+  <img alt="Wer was gelöst hat: grün = gelöst, rot = nicht gelöst, grau = vor dem Limit gestoppt." src="docs/img/solved-light.svg" width="860">
+</picture>
+
+Zeit für dieselben vier Aufgaben: blau = Cloud-Modelle, orange = lokale Modelle.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/time-dark.svg">
+  <img alt="Zeit für dieselben vier Aufgaben: blau = Cloud-Modelle, orange = lokale Modelle." src="docs/img/time-light.svg" width="860">
+</picture>
+
+Weitere Diagramme und Details stehen im [englischen README](README.md#tldr).
+
 ## Schnellstart
 
 Benötigt werden Linux (auch WSL2), Docker, ein Modellendpunkt und das separat verteilte ABAP-Aufgabenpaket

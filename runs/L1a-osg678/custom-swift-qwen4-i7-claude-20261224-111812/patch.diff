@@ -1,0 +1,76 @@
+diff --git a/test/write-boundary.mjs b/test/write-boundary.mjs
+index 11d559b..45b9904 100644
+--- a/test/write-boundary.mjs
++++ b/test/write-boundary.mjs
+@@ -98,4 +98,14 @@ describe("the write boundary: a padded CHAR stores the same on every engine", fu
+     const {trimLiterals} = await import("../tools/sql-literals.mjs");
+     expect(trimLiterals('SELECT "a b " FROM t WHERE k = 1')).to.equal('SELECT "a b " FROM t WHERE k = 1');
+   });
++
++  // Measured 2026-12-24: the regex this replaced recursed once per repetition
++  // in V8's backtracking engine and died with a RangeError on a single
++  // 15M-character literal; the scanner is one pass and does not.
++  it("and a 15M-character literal is trimmed without a stack overflow", async () => {
++    const {trimLiterals} = await import("../tools/sql-literals.mjs");
++    const big = "y".repeat(15_000_000);
++    expect(trimLiterals("INSERT INTO t (a, b) VALUES ('" + big + "   ', 'z  ')"))
++      .to.equal("INSERT INTO t (a, b) VALUES ('" + big + "', 'z')");
++  });
+ });
+diff --git a/tools/sql-literals.mjs b/tools/sql-literals.mjs
+index 70787f8..c04c563 100644
+--- a/tools/sql-literals.mjs
++++ b/tools/sql-literals.mjs
+@@ -24,9 +24,50 @@
+  *
+  *  An escaped quote (`''`) is left alone, and nothing outside a literal is
+  *  touched: a column name, a keyword and the spacing of the statement mean
+- *  what they meant. */
++ *  what they meant.
++ *
++ *  A hand-rolled scan, not a regex: `/'((?:[^']|'')*)'/g` recurses in V8's
++ *  backtracking engine once per repetition, so a statement carrying one
++ *  15M-character literal (a BLOB in a CHAR-ish column, measured 2026-12-24)
++ *  dies with a RangeError before a single character is trimmed. The scan is
++ *  one pass, no backtracking, and matches the regex exactly -- including the
++ *  regex's backtracking on an unterminated literal that ends in `''`: the
++ *  regex gives up the last consumed pair and closes at its first quote, so
++ *  the scan remembers pair starts as closing candidates and falls back to
++ *  the last one when the scan runs off the end. */
+ export function trimLiterals(sql) {
+-  return sql.replace(/'((?:[^']|'')*)'/g, (m, inner) => "'" + inner.replace(/ +$/, "") + "'");
++  const SQ = 39; // '
++  const n = sql.length;
++  let out = "";
++  let last = 0;
++  let i = sql.indexOf("'");
++  while (i !== -1) {
++    // Greedy walk of one literal: `''` is an escaped quote, a lone `'` closes.
++    let j = i + 1;
++    let closed = -1;
++    let candidate = -1; // start of the last `''` pair consumed, the regex's first backtrack point
++    while (j < n) {
++      if (sql.charCodeAt(j) === SQ) {
++        if (sql.charCodeAt(j + 1) === SQ) {
++          candidate = j;
++          j += 2;
++        } else {
++          closed = j;
++          break;
++        }
++      } else {
++        j++;
++      }
++    }
++    if (closed === -1) closed = candidate; // ran off the end: close where the regex would backtrack
++    if (closed === -1) break; // no literal here, and no later position can open one
++    let end = closed;
++    while (end > i + 1 && sql.charCodeAt(end - 1) === 32) end--; // trailing ordinary spaces only
++    out += sql.slice(last, i) + "'" + sql.slice(i + 1, end) + "'";
++    last = closed + 1;
++    i = sql.indexOf("'", last);
++  }
++  return last === 0 ? sql : out + sql.slice(last);
+ }
+ 
+ /**

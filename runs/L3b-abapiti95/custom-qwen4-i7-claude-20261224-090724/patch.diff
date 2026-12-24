@@ -1,0 +1,363 @@
+diff --git a/tsfront/lower_expr.go b/tsfront/lower_expr.go
+index c57868d..e8a85cd 100644
+--- a/tsfront/lower_expr.go
++++ b/tsfront/lower_expr.go
+@@ -2132,21 +2132,30 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 	}
+ 	if target == nil {
+ 		// Without a hint, derive the shape from the checker's type of the
+-		// literal (a synthesized shape class or a record map).
++		// literal: a synthesized shape class, or a record map for an
++		// index-signature type. Notes along the way describe the shape that
++		// was derived; only a blocking diagnostic rejects it.
+ 		if t := l.ck.GetTypeAtLocation(n); t != nil {
+ 			before := len(l.diags)
+ 			mapped := l.mapCheckerType(n, t)
+-			if len(l.diags) == before && mapped.Kind != hir.Void {
+-				l.hint = mapped
++			if !hasBlocking(l.diags[before:]) && mapped.Kind != hir.Void {
++				if mapped.Kind == hir.OrderedMap {
++					// An index-signature type is a record, not a shape.
++					return l.recordLiteral(n, mapped)
++				}
+ 				target = shapeClassOf(l.out.Classes, mapped)
+-			} else {
++			}
++			if target == nil {
+ 				l.diags = l.diags[:before]
++			} else {
++				l.hint = mapped
+ 			}
+ 		}
+ 	}
+ 	if target == nil {
+ 		// An empty literal with a shape hint constructs the shape with
+-		// absent optionals; a synthesized checker shape otherwise.
++		// absent optionals; a memberless checker type has no shape to name
++		// and gets the empty structural shape instead.
+ 		props := n.AsObjectLiteralExpression().Properties.Nodes
+ 		if len(props) == 0 {
+ 			if hint.Kind == hir.ClassRef {
+@@ -2168,16 +2177,9 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 					}
+ 				}
+ 			}
+-			if t := l.ck.GetTypeAtLocation(n); t != nil && t.Symbol() == nil {
+-				if c := l.synthFromProperties(n, l.ck.GetPropertiesOfType(t)); c != nil {
+-					args := []*hir.Expr{}
+-					for _, p := range c.Ctor.Params {
+-						if p.Type.Kind != hir.Optional {
+-							return nil
+-						}
+-						args = append(args, &hir.Expr{Kind: hir.Lit, Type: p.Type})
+-					}
+-					return &hir.Expr{Kind: hir.New, Node: l.node(n), Type: hir.Ref(c.Name), Args: args}
++			if t := l.ck.GetTypeAtLocation(n); t != nil && l.emptyObjectType(t) {
++				if c := l.synthFromProperties(n, nil); c != nil {
++					return &hir.Expr{Kind: hir.New, Node: l.node(n), Type: hir.Ref(c.Name), Args: []*hir.Expr{}}
+ 				}
+ 			}
+ 		}
+diff --git a/tsfront/lower_types.go b/tsfront/lower_types.go
+index a697fe5..6edac91 100644
+--- a/tsfront/lower_types.go
++++ b/tsfront/lower_types.go
+@@ -548,8 +548,9 @@ func (l *lowerer) mapCheckerType(n *ast.Node, t *checker.Type) hir.Type {
+ 			l.diags = l.diags[:before]
+ 		}
+ 		// Anonymous object shapes (fresh literal types included): synthesize
+-		// from the members.
+-		if props := l.ck.GetPropertiesOfType(t); len(props) > 0 {
++		// from the members. A memberless one is the type of an empty literal
++		// and still gets the empty structural shape.
++		if props := l.ck.GetPropertiesOfType(t); len(props) > 0 || l.emptyObjectType(t) {
+ 			if c := l.synthFromProperties(n, props); c != nil {
+ 				return hir.Ref(c.Name)
+ 			}
+@@ -566,6 +567,27 @@ func (l *lowerer) mapCheckerType(n *ast.Node, t *checker.Type) hir.Type {
+ 	return hir.T(hir.Void)
+ }
+ 
++// emptyObjectType reports whether t is a memberless anonymous object type:
++// the type of `{}` with no contextual shape. Only type-literal symbols count;
++// named types, index signatures and callable types keep failing closed.
++func (l *lowerer) emptyObjectType(t *checker.Type) bool {
++	if t == nil || t.Flags()&checker.TypeFlagsObject == 0 {
++		return false
++	}
++	sym := t.Symbol()
++	if sym == nil || sym.Flags&(ast.SymbolFlagsTypeLiteral|ast.SymbolFlagsObjectLiteral) == 0 {
++		return false
++	}
++	if len(l.ck.GetIndexInfosOfType(t)) != 0 {
++		return false
++	}
++	if len(l.ck.GetSignaturesOfType(t, checker.SignatureKindCall)) != 0 ||
++		len(l.ck.GetSignaturesOfType(t, checker.SignatureKindConstruct)) != 0 {
++		return false
++	}
++	return len(l.ck.GetPropertiesOfType(t)) == 0
++}
++
+ // synthFromProperties builds a shape class from a list of property symbols.
+ func (l *lowerer) synthFromProperties(n *ast.Node, props []*ast.Symbol) *hir.Class {
+ 	var fields []hir.Field
+diff --git a/tsfront/objlit_test.go b/tsfront/objlit_test.go
+new file mode 100644
+index 0000000..cfed396
+--- /dev/null
++++ b/tsfront/objlit_test.go
+@@ -0,0 +1,253 @@
++package tsfront
++
++import (
++	"fmt"
++	"sort"
++	"strings"
++	"testing"
++
++	"github.com/oisee/abapiti/hir"
++	"github.com/oisee/abapiti/hir/abap"
++)
++
++// lowerSourceProbe lowers a single-file source and requires it to lower
++// cleanly: no blocking diagnostic and a verified program.
++func lowerSourceProbe(t *testing.T, source string) *hir.Program {
++	t.Helper()
++	prog, diags := lowerProbe(t, sourceProbe(t, source))
++	for _, d := range diags {
++		if !strings.HasPrefix(d.Category, "note-") {
++			t.Fatalf("blocking %s: %s", d.Category, d)
++		}
++	}
++	if errs := hir.Verify(prog); len(errs) > 0 {
++		t.Fatalf("HIR does not verify: %v", errs)
++	}
++	return prog
++}
++
++// shapeClasses lists the synthesized structural shapes, shortest first.
++func shapeClasses(prog *hir.Program) []string {
++	var names []string
++	for _, c := range prog.Classes {
++		if strings.HasPrefix(c.Name, "shape.") {
++			names = append(names, c.Name)
++		}
++	}
++	sort.Strings(names)
++	return names
++}
++
++func shapeFields(prog *hir.Program, name string) []string {
++	for _, c := range prog.Classes {
++		if c.Name != name {
++			continue
++		}
++		var out []string
++		for _, f := range c.Fields {
++			out = append(out, f.Name+":"+f.Type.String())
++		}
++		sort.Strings(out)
++		return out
++	}
++	return nil
++}
++
++// runProbe lowers a probe, emits it through both backends and runs the Go
++// rendering, comparing the result of Probe.run.
++func runProbe(t *testing.T, source, want string) *hir.Program {
++	t.Helper()
++	prog := lowerSourceProbe(t, source)
++	if _, _, err := abap.EmitNamed(prog); err != nil {
++		t.Fatalf("ABAP emit: %v", err)
++	}
++	if got := runGoHIR(t, prog, fmt.Sprintf("fmt.Print(%s())", goEntry("input.ts.Probe", "run"))); got != want {
++		t.Fatalf("Go emit: got %q want %q", got, want)
++	}
++	return prog
++}
++
++// An anonymous literal has no named target shape: its structural type is
++// synthesized, and every position an expression can take accepts it.
++func TestObjectLiteralAnonymousPositions(t *testing.T) {
++	for _, tc := range []struct{ name, source, want string }{
++		{"local", `export class Probe {
++  static run(): string { const v = { a: 1, b: "x" }; return v.b; }
++}`, "x"},
++		{"argument", `function use(v: { a: number }): number { return v.a; }
++export class Probe {
++  static run(): number { return use({ a: 3 }); }
++}`, "3"},
++		{"return", `export class Probe {
++  static make(): { a: number, b: string } { return { a: 1, b: "x" }; }
++  static run(): string { return Probe.make().b; }
++}`, "x"},
++		{"nested", `export class Probe {
++  static run(): number { const v = { inner: { deep: 2 }, tail: 1 }; return v.inner.deep + v.tail; }
++}`, "3"},
++		{"deep", `export class Probe {
++  static run(): number { const v = { a: { b: { c: 5 } } }; return v.a.b.c; }
++}`, "5"},
++		{"arrayelement", `export class Probe {
++  static run(): number { const list: { a: number }[] = [{ a: 1 }, { a: 2 }]; return list[1].a; }
++}`, "2"},
++		{"parameter", `function use(v?: { a: string }): string { return v ? v.a : "none"; }
++export class Probe {
++  static run(): string { return use({ a: "opt" }); }
++}`, "opt"},
++		{"field", `export class Probe {
++  static v = { a: 1, b: "x" };
++  static run(): string { return Probe.v.b; }
++}`, "x"},
++		{"shorthand", `export class Probe {
++  static run(): string { const a = "short"; const v = { a }; return v.a; }
++}`, "short"},
++		{"spread", `export class Probe {
++  static run(): string { const base = { a: 1, b: "x" }; const v = { ...base, b: "y" }; return v.b; }
++}`, "y"},
++	} {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) { runProbe(t, tc.source, tc.want) })
++	}
++}
++
++// Equivalent field layouts share one synthesized shape, whatever order the
++// literal writes its properties in.
++func TestObjectLiteralShapeReuse(t *testing.T) {
++	prog := lowerSourceProbe(t, `export class Probe {
++  static forward(): { a: number, b: string } { return { a: 1, b: "x" }; }
++  static reversed(): { b: string, a: number } { return { b: "y", a: 2 }; }
++  static run(): string { return Probe.forward().b + "" + Probe.reversed().a; }
++}`)
++	shapes := shapeClasses(prog)
++	if len(shapes) != 1 {
++		t.Fatalf("expected one shared shape, got %v", shapes)
++	}
++	if got, want := strings.Join(shapeFields(prog, shapes[0]), ","), "a:number,b:string"; got != want {
++		t.Fatalf("fields = %s, want %s", got, want)
++	}
++	if _, _, err := abap.EmitNamed(prog); err != nil {
++		t.Fatal(err)
++	}
++	if got := runGoHIR(t, prog, fmt.Sprintf("fmt.Print(%s())", goEntry("input.ts.Probe", "run"))); got != "x2" {
++		t.Fatalf("Go emit: got %q", got)
++	}
++}
++
++// Distinct field layouts stay distinct.
++func TestObjectLiteralShapeIdentity(t *testing.T) {
++	prog := lowerSourceProbe(t, `export class Probe {
++  static text(): { value: string } { return { value: "s" }; }
++  static count(): { value: number } { return { value: 1 }; }
++  static run(): string { return Probe.text().value; }
++}`)
++	if got, want := len(shapeClasses(prog)), 2; got != want {
++		t.Fatalf("shapes = %d, want %d: %v", got, want, shapeClasses(prog))
++	}
++}
++
++// Optional properties keep their absence; a readonly view of a shape is the
++// same physical layout as the plain shape.
++func TestObjectLiteralOptionalAndReadonly(t *testing.T) {
++	plain := lowerSourceProbe(t, `export class Probe {
++  static run(): string { const v = { a: "plain" }; return v.a; }
++}`)
++	readonly := lowerSourceProbe(t, `export class Probe {
++  static run(): string { const v: Readonly<{ a: string }> = { a: "ro" }; return v.a; }
++}`)
++	if got, want := shapeClasses(plain), shapeClasses(readonly); got[0] != want[0] || len(got) != 1 || len(want) != 1 {
++		t.Fatalf("readonly view has a different layout: %v vs %v", got, want)
++	}
++	if got := runGoHIR(t, readonly, fmt.Sprintf("fmt.Print(%s())", goEntry("input.ts.Probe", "run"))); got != "ro" {
++		t.Fatalf("Go emit: got %q", got)
++	}
++
++	optional := lowerSourceProbe(t, `export class Probe {
++  static run(): string { const v: { a?: string, b: string } = { b: "only" }; return v.b + (v.a === undefined ? "" : v.a); }
++}`)
++	shapes := shapeClasses(optional)
++	if len(shapes) != 1 {
++		t.Fatalf("expected one shape, got %v", shapes)
++	}
++	fields := shapeFields(optional, shapes[0])
++	if got, want := strings.Join(fields, ","), "a:optional<string>,b:string"; got != want {
++		t.Fatalf("fields = %s, want %s", got, want)
++	}
++	if got := runGoHIR(t, optional, fmt.Sprintf("fmt.Print(%s())", goEntry("input.ts.Probe", "run"))); got != "only" {
++		t.Fatalf("Go emit: got %q", got)
++	}
++}
++
++// An empty literal uses the contextual shape when there is one and the empty
++// structural shape when there is not.
++func TestObjectLiteralEmpty(t *testing.T) {
++	ctx := lowerSourceProbe(t, `export interface Shape { a?: string, b?: number }
++export class Probe {
++  static run(): string { const w: Shape = {}; return w.a === undefined ? "empty" : w.a; }
++}`)
++	if shapes := shapeClasses(ctx); len(shapes) != 0 {
++		t.Fatalf("contextual shape was replaced by %v", shapes)
++	}
++	if got := runGoHIR(t, ctx, fmt.Sprintf("fmt.Print(%s())", goEntry("input.ts.Probe", "run"))); got != "empty" {
++		t.Fatalf("Go emit: got %q", got)
++	}
++
++	bare := runProbe(t, `export class Probe {
++  static run(): number { const v = {}; return 1; }
++}`, "1")
++	if shapes := shapeClasses(bare); len(shapes) != 1 {
++		t.Fatalf("expected the empty structural shape, got %v", shapes)
++	}
++
++	nested := runProbe(t, `export class Probe {
++  static run(): number { const v = { inner: {}, tail: 3 }; return v.tail; }
++}`, "3")
++	if shapes := shapeClasses(nested); len(shapes) != 2 {
++		t.Fatalf("expected the empty shape next to the literal's shape, got %v", shapes)
++	}
++}
++
++// A contextual union or optional type selects the constituent whose fields
++// the literal writes; nothing else about the literal changes.
++func TestObjectLiteralContextual(t *testing.T) {
++	union := lowerSourceProbe(t, `export class Probe {
++  static pick(flag: boolean): { a: number } | { b: string } { return flag ? { a: 1 } : { b: "x" }; }
++  static run(): number { return 0; }
++}`)
++	shapes := shapeClasses(union)
++	if len(shapes) != 2 {
++		t.Fatalf("union constituents lost: %v", shapes)
++	}
++	if _, _, err := abap.EmitNamed(union); err != nil {
++		t.Fatal(err)
++	}
++
++	optional := lowerSourceProbe(t, `export interface Box { a?: string, b?: number }
++export class Probe {
++  static open(box?: Box): string { return box === undefined ? "absent" : box.b === undefined ? "partial" : "full"; }
++  static run(): string { return Probe.open({}); }
++}`)
++	if got := runGoHIR(t, optional, fmt.Sprintf("fmt.Print(%s())", goEntry("input.ts.Probe", "run"))); got != "partial" {
++		t.Fatalf("Go emit: got %q", got)
++	}
++	if shapes := shapeClasses(optional); len(shapes) != 0 {
++		t.Fatalf("contextual interface replaced by %v", shapes)
++	}
++}
++
++// A record-like literal is an insertion-ordered map, never a class shape.
++func TestObjectLiteralRecord(t *testing.T) {
++	prog := runProbe(t, `export class Probe {
++  static run(): number { const v: { [k: string]: number } = { x: 1, y: 2 }; return v["y"]; }
++}`, "2")
++	if shapes := shapeClasses(prog); len(shapes) != 0 {
++		t.Fatalf("record forced into shape classes %v", shapes)
++	}
++	alias := runProbe(t, `type Counts = Record<string, number>;
++export class Probe {
++  static run(): number { const v: Counts = { x: 3, y: 4 }; return v["x"] + v["y"]; }
++}`, "7")
++	if shapes := shapeClasses(alias); len(shapes) != 0 {
++		t.Fatalf("record forced into shape classes %v", shapes)
++	}
++}

@@ -1,0 +1,332 @@
+diff --git a/tools/gogen/emit-go.mjs b/tools/gogen/emit-go.mjs
+index 165c026..69627bd 100644
+--- a/tools/gogen/emit-go.mjs
++++ b/tools/gogen/emit-go.mjs
+@@ -2320,6 +2320,7 @@ function conv(e, ctx) {
+     case "c2n":
+       if (to === "f") return `abap.ParseF(${x})`;
+       if (to === "i") return `abap.ParseI(${x})`;
++      if (to === "int8") return `abap.ParseI8(${x})`;
+       break;
+     default: break;
+   }
+diff --git a/tools/gogen/emit-js.mjs b/tools/gogen/emit-js.mjs
+index 67206f9..2b9e452 100644
+--- a/tools/gogen/emit-js.mjs
++++ b/tools/gogen/emit-js.mjs
+@@ -1148,6 +1148,7 @@ function conv(e, ctx) {
+     case "c2n":
+       if (to === "f") return `abap.ParseF(${x})`;
+       if (to === "i") return `abap.ParseI(${x})`;
++      if (to === "int8") return `abap.ParseI8(${x})`;
+       break;
+     default: break;
+   }
+diff --git a/tools/gogen/go/abap/c2int8_test.go b/tools/gogen/go/abap/c2int8_test.go
+new file mode 100644
+index 0000000..631fa34
+--- /dev/null
++++ b/tools/gogen/go/abap/c2int8_test.go
+@@ -0,0 +1,96 @@
++package abap
++
++import (
++	"math/big"
++	"math/rand"
++	"strconv"
++	"testing"
++)
++
++// ParseI8: the ParseI rules at int8's width. The corpus mirrors the
++// semantics fixture (ZCL_GOGEN_T_C2INT8): endpoints exact, a value past
++// them (a rounded one included) CO, malformed text NN, blanks 0.
++func TestParseI8(t *testing.T) {
++	cases := []struct{ in, want string }{
++		{"12", "12"}, {" 12 ", "12"}, {"-12", "-12"}, {"12-", "-12"}, {"+12", "12"},
++		{"2.5", "3"}, {"-2.5", "-3"}, {".5", "1"}, {"5.", "5"}, {"0012", "12"},
++		{"", "0"}, {"   ", "0"}, {"-", "NN"}, {"+", "NN"}, {".", "NN"},
++		{"abc", "NN"}, {"12 3", "NN"}, {"1E3", "NN"}, {"- 12", "-12"}, {"12 -", "-12"},
++		{"12 abc", "NN"}, {"+-1", "NN"}, {"-1-", "NN"}, {"0x10", "NN"}, {"1_0", "NN"}, {"12.5.5", "NN"},
++		{"9223372036854775807", "9223372036854775807"},
++		{"-9223372036854775808", "-9223372036854775808"},
++		{"9223372036854775808", "CO"},
++		{"-9223372036854775809", "CO"},
++		{"2147483648", "2147483648"},
++		{"99999999999999999999", "CO"},
++		{"-99999999999999999999", "CO"},
++		{"9223372036854775807.5", "CO"},
++		{"-9223372036854775807.5", "-9223372036854775808"},
++		{"-9223372036854775808.5", "CO"},
++		{"9223372036854775807.4999", "9223372036854775807"},
++		{"-9223372036854775808.4999", "-9223372036854775808"},
++		{"0.5", "1"}, {"-0.5", "-1"}, {"0.49999", "0"}, {"-0.49999", "0"}, {"1.49999", "1"},
++		{"  9223372036854775807  ", "9223372036854775807"},
++		{"9223372036854775807-", "-9223372036854775807"},
++		{"+9223372036854775808", "CO"},
++	}
++	for _, c := range cases {
++		got := catch(func() string { return strconv.FormatInt(ParseI8(c.in), 10) })
++		if got != c.want {
++			t.Errorf("ParseI8(%q) = %s, want %s", c.in, got, c.want)
++		}
++	}
++}
++
++// Random valid texts cross-checked against math/big: the round away from
++// zero, the exact accumulation of the digits and the range decision, both
++// endpoints, at widths that reach past uint64 accumulation
++func TestParseI8AgainstBig(t *testing.T) {
++	rng := rand.New(rand.NewSource(7))
++	digits := func(n int) string {
++		s := make([]byte, n)
++		for i := range s {
++			s[i] = byte('0' + rng.Intn(10))
++		}
++		return string(s)
++	}
++	one := big.NewInt(1)
++	for i := 0; i < 20000; i++ {
++		whole := digits(1 + rng.Intn(21))
++		frac := ""
++		if rng.Intn(3) == 0 {
++			frac = "." + digits(1 + rng.Intn(4))
++		}
++		neg := rng.Intn(2) == 0
++		// one sign, leading or trailing, never both; blanks around
++		text := whole + frac
++		if neg {
++			if rng.Intn(2) == 0 {
++				text = "-" + text
++			} else {
++				text += "-"
++			}
++		}
++		if rng.Intn(2) == 0 {
++			text = " " + text + "  "
++		}
++		m, ok := new(big.Int).SetString(whole, 10)
++		if !ok {
++			t.Fatalf("generator produced %q", whole)
++		}
++		if frac != "" && frac[1] >= '5' {
++			m.Add(m, one)
++		}
++		if neg {
++			m.Neg(m)
++		}
++		want := "CO"
++		if m.IsInt64() {
++			want = m.String()
++		}
++		got := catch(func() string { return strconv.FormatInt(ParseI8(text), 10) })
++		if got != want {
++			t.Fatalf("ParseI8(%q) = %s, want %s", text, got, want)
++		}
++	}
++}
+diff --git a/tools/gogen/go/abap/conv.go b/tools/gogen/go/abap/conv.go
+index 17c7e05..65e5705 100644
+--- a/tools/gogen/go/abap/conv.go
++++ b/tools/gogen/go/abap/conv.go
+@@ -195,6 +195,55 @@ func ParseI(v string) int32 {
+ 	return int32(n)
+ }
+ 
++// ParseI8 converts a character value to int8 by the ParseI rules (blanks
++// around, one sign, digits with at most one point, no exponent, the
++// fraction rounded half away from zero), at int8's width: the whole digits
++// accumulate unsigned, so every signed 64-bit value including both
++// endpoints is exact, and a value past them -- a rounded value included --
++// is CX_SY_CONVERSION_OVERFLOW, anything malformed CX_SY_CONVERSION_NO_NUMBER.
++// Blanks are 0.
++func ParseI8(v string) int64 {
++	t := strings.Trim(v, " ")
++	if t == "" {
++		return 0
++	}
++	neg, body, ok := numSign(t)
++	body = strings.Trim(body, " ")
++	if !ok || !decimalDigits(body) {
++		panic(ArithmeticError{Class: "CX_SY_CONVERSION_NO_NUMBER", Op: "c->int8"})
++	}
++	whole, frac := body, ""
++	if i := strings.IndexByte(body, '.'); i >= 0 {
++		whole, frac = body[:i], body[i+1:]
++	}
++	whole = strings.TrimLeft(whole, "0")
++	// 19 digits accumulate in uint64 with room for the round-up (the
++	// endpoints have 19, 20 is past int8's range with room to spare)
++	if len(whole) > 19 {
++		panic(ArithmeticError{Class: "CX_SY_CONVERSION_OVERFLOW", Op: "c->int8"})
++	}
++	var n uint64
++	for i := 0; i < len(whole); i++ {
++		n = n*10 + uint64(whole[i]-'0')
++	}
++	if frac != "" && frac[0] >= '5' {
++		n++
++	}
++	if neg {
++		if n > math.MaxInt64+1 {
++			panic(ArithmeticError{Class: "CX_SY_CONVERSION_OVERFLOW", Op: "c->int8"})
++		}
++		if n == math.MaxInt64+1 {
++			return math.MinInt64
++		}
++		return -int64(n)
++	}
++	if n > math.MaxInt64 {
++		panic(ArithmeticError{Class: "CX_SY_CONVERSION_OVERFLOW", Op: "c->int8"})
++	}
++	return int64(n)
++}
++
+ // I8ToI and F2I8: int8 into i with an overflow check, f into int8 rounded.
+ func I8ToI(v int64) int32 { return check(v, "int8->i") }
+ 
+diff --git a/tools/gogen/js/abap.mjs b/tools/gogen/js/abap.mjs
+index d4b8241..129950e 100644
+--- a/tools/gogen/js/abap.mjs
++++ b/tools/gogen/js/abap.mjs
+@@ -120,8 +120,8 @@ export function IToX(v, n, width = 4) {
+   return bytes.replace(/^\0+(?=.)/s, ""); // Keep 00 for zero; oracle confirms 5/6-byte int8.
+ }
+ export const XToHex = (v) => [...v].map((c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("").toUpperCase();
+-// text into f and into i, as A4H does (parity-wave2, ZCL_GOGEN_T_C2NUM;
+-// the rules are written out at go/abap/conv.go ParseF / ParseI)
++// text into f, into i and into int8, as A4H does (parity-wave2, ZCL_GOGEN_T_C2NUM;
++// the rules are written out at go/abap/conv.go ParseF / ParseI / ParseI8)
+ function numSign(t) {
+   let signs = 0;
+   let neg = false;
+@@ -162,6 +162,24 @@ export function ParseI(v) {
+   if (n > 2147483647 || n < -2147483648) throw new AbapError("CX_SY_CONVERSION_OVERFLOW", "c->i");
+   return n;
+ }
++// the ParseI rules at int8's width: BigInt all the way, so every signed
++// 64-bit value including both endpoints is exact, and a value past them --
++// a rounded value included -- is an overflow
++export function ParseI8(v) {
++  const t = v.replace(/^ +| +$/g, "");
++  if (t === "") return 0n;
++  const {neg, body: raw, ok} = numSign(t);
++  const body = raw.replace(/^ +| +$/g, "");
++  if (!ok || !decimalDigits(body)) throw new AbapError("CX_SY_CONVERSION_NO_NUMBER", "c->int8");
++  const dot = body.indexOf(".");
++  const whole = (dot < 0 ? body : body.slice(0, dot)).replace(/^0+/, "");
++  const frac = dot < 0 ? "" : body.slice(dot + 1);
++  let n = whole === "" ? 0n : BigInt(whole);
++  if (frac !== "" && frac[0] >= "5") n++;
++  if (neg) n = -n;
++  if (n > 9223372036854775807n || n < -9223372036854775808n) throw new AbapError("CX_SY_CONVERSION_OVERFLOW", "c->int8");
++  return n;
++}
+ export const ToUpper = (v) => v.toUpperCase();
+ export const ToLower = (v) => v.toLowerCase();
+ // A string without surrogates has one UTF-16 unit per character, so its
+diff --git a/tools/gogen/semantics.mjs b/tools/gogen/semantics.mjs
+index 26a2eff..771d924 100644
+--- a/tools/gogen/semantics.mjs
++++ b/tools/gogen/semantics.mjs
+@@ -255,6 +255,13 @@ const EXPECT = {
+   // strconv.ParseFloat / Number( ) before (the $batch of mocha.mjs dumps
+   // on Seats = "abc" by design: NN either way)
+   ZCL_GOGEN_T_C2NUM: "[12]12/12.000 [ 12 ]12/12.000 [-12]-12/-12.000 [12-]-12/-12.000 [+12]12/12.000 [2.5]3/2.500 [-2.5]-3/-2.500 [.5]1/0.500 [5.]5/5.000 [1E3]NN/1000.000 [1e3]NN/1000.000 [1.5E+2]NN/150.000 [nan]NN/OV [inf]NN/OV [Infinity]NN/OV [0x10]NN/NN [1_0]NN/NN [1,5]NN/NN [12 3]NN/12.000 [abc]NN/NN []0/0.000 [   ]0/0.000 [-]NN/NN [3000000000]OV/3000000000.000 [12 abc]NN/12.000 [1 2 3]NN/1.000 [- 12]-12/NN [12 -]-12/12.000 [ -12 ]-12/-12.000 [1E 3]NN/NN [E3]NN/NN [1E]NN/NN [1e+]NN/NN [1.5.2]NN/NN [+-1]NN/NN [--1]NN/NN [-1-]NN/NN [0012]12/12.000 [.]NN/NN [+]NN/NN [2147483647.4]2147483647/2147483647.400 [2147483647.5]OV/2147483647.500 [-2147483648.5]OV/-2147483648.500 [-2147483648.4]-2147483648/-2147483648.400 [1.49999]1/1.500 [12 3 ]NN/12.000 [1E400]NN/OV [1E-400]NN/0.000 [1.5E3-]NN/-1500.000 [1.5D3]NN/NN [12a]NN/NN [1.e2]NN/100.000 [.5e1]NN/5.000 [1E+03]NN/1000.000 ",
++  // not an A4H value: the ZCL_GOGEN_T_C2NUM rules for a text into an i, at
++  // int8's width -- the whole digits exact (9223372036854775807,
++  // -9223372036854775808), a 19-digit whole and the round-up past
++  // MaxInt64 OV, the fraction half away from zero reaching MinInt64
++  // (-9223372036854775807.5) and not reaching it (-9223372036854775808.4999),
++  // blanks 0, malformed text NN; the result written back as decimal
++  ZCL_GOGEN_T_C2INT8: "[12]12[ 12 ]12[-12]-12[12-]-12[+12]12[2.5]3[-2.5]-3[.5]1[5.]5[0012]12[]0[   ]0[-]NN[+]NN[.]NN[abc]NN[12 3]NN[1E3]NN[- 12]-12[12 -]-12[12 abc]NN[+-1]NN[-1-]NN[0x10]NN[1_0]NN[12.5.5]NN[9223372036854775807]9223372036854775807[-9223372036854775808]-9223372036854775808[9223372036854775808]OV[-9223372036854775809]OV[2147483648]2147483648[99999999999999999999]OV[-99999999999999999999]OV[9223372036854775807.5]OV[-9223372036854775807.5]-9223372036854775808[-9223372036854775808.5]OV[9223372036854775807.4999]9223372036854775807[-9223372036854775808.4999]-9223372036854775808[0.5]1[-0.5]-1[0.49999]0[-0.49999]0[1.49999]1[  9223372036854775807  ]9223372036854775807[9223372036854775807-]-9223372036854775807[+9223372036854775808]OV",
+   // parity-wave2, A4H 2026-09-24 ($ZOSG_TMP_0081, ABAP Unit probe of this
+   // class): CREATE DATA LIKE LINE OF a generic table of elementary rows is
+   // a new initial value of the row type (d 00000000, n zeros, i 0), which
+diff --git a/tools/gogen/testdata/zcl_gogen_t_c2int8.clas.abap b/tools/gogen/testdata/zcl_gogen_t_c2int8.clas.abap
+new file mode 100644
+index 0000000..5657747
+--- /dev/null
++++ b/tools/gogen/testdata/zcl_gogen_t_c2int8.clas.abap
+@@ -0,0 +1,82 @@
++CLASS zcl_gogen_t_c2int8 DEFINITION PUBLIC FINAL CREATE PUBLIC.
++* a text moved into an int8: the ParseI rules of ZCL_GOGEN_T_C2NUM at
++* int8's width -- the endpoints exact, a value past them (a rounded one
++* included) CX_SY_CONVERSION_OVERFLOW, malformed text
++* CX_SY_CONVERSION_NO_NUMBER -- and the result written back as decimal
++  PUBLIC SECTION.
++    CLASS-METHODS run RETURNING VALUE(rv) TYPE string.
++  PRIVATE SECTION.
++    CLASS-METHODS to_i8
++      IMPORTING iv_text   TYPE string
++      RETURNING VALUE(rv) TYPE string.
++ENDCLASS.
++
++CLASS zcl_gogen_t_c2int8 IMPLEMENTATION.
++  METHOD to_i8.
++    DATA lv_i8 TYPE int8.
++    TRY.
++        lv_i8 = iv_text.
++        rv = |{ lv_i8 }|.
++      CATCH cx_sy_conversion_no_number.
++        rv = 'NN'.
++      CATCH cx_sy_conversion_overflow.
++        rv = 'OV'.
++    ENDTRY.
++  ENDMETHOD.
++
++  METHOD run.
++    DATA lt_text TYPE STANDARD TABLE OF string WITH DEFAULT KEY.
++    DATA lv_text TYPE string.
++    APPEND `12` TO lt_text.
++    APPEND ` 12 ` TO lt_text.
++    APPEND `-12` TO lt_text.
++    APPEND `12-` TO lt_text.
++    APPEND `+12` TO lt_text.
++    APPEND `2.5` TO lt_text.
++    APPEND `-2.5` TO lt_text.
++    APPEND `.5` TO lt_text.
++    APPEND `5.` TO lt_text.
++    APPEND `0012` TO lt_text.
++    APPEND `` TO lt_text.
++    APPEND `   ` TO lt_text.
++    APPEND `-` TO lt_text.
++    APPEND `+` TO lt_text.
++    APPEND `.` TO lt_text.
++    APPEND `abc` TO lt_text.
++    APPEND `12 3` TO lt_text.
++    APPEND `1E3` TO lt_text.
++    APPEND `- 12` TO lt_text.
++    APPEND `12 -` TO lt_text.
++    APPEND `12 abc` TO lt_text.
++    APPEND `+-1` TO lt_text.
++    APPEND `-1-` TO lt_text.
++    APPEND `0x10` TO lt_text.
++    APPEND `1_0` TO lt_text.
++    APPEND `12.5.5` TO lt_text.
++* int8's endpoints, and what the width adds over the i rules
++    APPEND `9223372036854775807` TO lt_text.
++    APPEND `-9223372036854775808` TO lt_text.
++    APPEND `9223372036854775808` TO lt_text.
++    APPEND `-9223372036854775809` TO lt_text.
++    APPEND `2147483648` TO lt_text.
++    APPEND `99999999999999999999` TO lt_text.
++    APPEND `-99999999999999999999` TO lt_text.
++* the fraction rounding half away from zero, into the endpoints and past them
++    APPEND `9223372036854775807.5` TO lt_text.
++    APPEND `-9223372036854775807.5` TO lt_text.
++    APPEND `-9223372036854775808.5` TO lt_text.
++    APPEND `9223372036854775807.4999` TO lt_text.
++    APPEND `-9223372036854775808.4999` TO lt_text.
++    APPEND `0.5` TO lt_text.
++    APPEND `-0.5` TO lt_text.
++    APPEND `0.49999` TO lt_text.
++    APPEND `-0.49999` TO lt_text.
++    APPEND `1.49999` TO lt_text.
++    APPEND `  9223372036854775807  ` TO lt_text.
++    APPEND `9223372036854775807-` TO lt_text.
++    APPEND `+9223372036854775808` TO lt_text.
++    LOOP AT lt_text INTO lv_text.
++      rv = |{ rv }[{ lv_text }]{ to_i8( lv_text ) }|.
++    ENDLOOP.
++  ENDMETHOD.
++ENDCLASS.

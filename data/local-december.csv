@@ -1,0 +1,5 @@
+executor,model,decode_tok_s_all_10,output_tokens_8,model_time_s_8,wall_s_8,requests_8
+custom-glimmer15-i7-claude,Muse Glimmer 1.5,46.9,149085,3685,4856,463
+custom-swift15-i7-claude,Swift 1.5,56.0,343013,7357,8988,528
+custom-qwen4-i7-claude,Qwen4,103.8,757100,8082,10556,929
+custom-swift-qwen4-i7-claude,Swift-Qwen4,102.8,472923,5046,11538,597

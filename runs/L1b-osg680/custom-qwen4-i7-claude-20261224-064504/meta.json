@@ -1,0 +1,16 @@
+{
+  "harness": "claude",
+  "provider": "custom",
+  "model": "qwen4-35b-a3b-ud-q4_k_xl",
+  "effort": "high",
+  "round": "4",
+  "harness_version": "2.1.288 (Claude Code)",
+  "started_at": "2026-12-24T06:45:07+00:00",
+  "net_policy": "open",
+  "no_subagents": "1",
+  "finished_at": "2026-12-24T07:07:38+00:00",
+  "exit_code": "0",
+  "protocol": "time-scaled-v1",
+  "time_scale": "5",
+  "time_limit_s": 9000
+}

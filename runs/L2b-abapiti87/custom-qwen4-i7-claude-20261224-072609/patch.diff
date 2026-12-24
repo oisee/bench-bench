@@ -1,0 +1,1708 @@
+diff --git a/cmd/abapiti/abaplint.go b/cmd/abapiti/abaplint.go
+index 5c3f993..2a46d08 100644
+--- a/cmd/abapiti/abaplint.go
++++ b/cmd/abapiti/abaplint.go
+@@ -292,11 +292,19 @@ func runAbaplint(cmd *cobra.Command, args []string) error {
+ 		sources := copyMap(emitted)
+ 		d := tsfront.Drivers()
+ 		a4h := d.A4HClass
+-		sources[a4h+".clas.abap"] = tsfront.RegistryRunCorpusClass(a4h, runSHA, negative, names)
+-		sources[d.RunReport+".prog.abap"] = tsfront.RegistryRunReport(d.RunReport, a4h, false)
+-		sources[d.CleanReport+".prog.abap"] = tsfront.RegistryRunReport(d.CleanReport, a4h, false)
++		extra := map[string]string{
++			a4h + ".clas.abap":           tsfront.RegistryRunCorpusClass(a4h, runSHA, negative, names),
++			d.RunReport + ".prog.abap":   tsfront.RegistryRunReport(d.RunReport, a4h, false),
++			d.CleanReport + ".prog.abap": tsfront.RegistryRunReport(d.CleanReport, a4h, false),
++		}
+ 		if negative != nil {
+-			sources[d.NegReport+".prog.abap"] = tsfront.RegistryRunReport(d.NegReport, a4h, true)
++			extra[d.NegReport+".prog.abap"] = tsfront.RegistryRunReport(d.NegReport, a4h, true)
++		}
++		if err := formatSources(extra); err != nil {
++			return err
++		}
++		for name, src := range extra {
++			sources[name] = src
+ 		}
+ 		if err := os.MkdirAll(dir, 0755); err != nil {
+ 			return err
+@@ -327,8 +335,16 @@ func runAbaplint(cmd *cobra.Command, args []string) error {
+ 				return err
+ 			}
+ 			run := tsfront.Drivers().OSGRun
+-			sources[run+".clas.abap"] = tsfront.RegistryRunClass(run, inputs, string(cfg), runSHA, 0, names)
+-			sources[run+".clas.testclasses.abap"] = tsfront.RegistryRunTest(run, "")
++			extra := map[string]string{
++				run + ".clas.abap":             tsfront.RegistryRunClass(run, inputs, string(cfg), runSHA, 0, names),
++				run + ".clas.testclasses.abap": tsfront.RegistryRunTest(run, ""),
++			}
++			if err := formatSources(extra); err != nil {
++				return err
++			}
++			for name, src := range extra {
++				sources[name] = src
++			}
+ 			what = fmt.Sprintf("the classes + %s with %d embedded files (its unit test fails with the report line; ok=X is the verdict)", strings.ToUpper(run), len(inputs))
+ 		}
+ 		if err := writeSources(dir, sources); err != nil {
+@@ -346,7 +362,11 @@ func runAbaplint(cmd *cobra.Command, args []string) error {
+ 		if err := writeSources(filepath.Join(dir, "lib"), emitted); err != nil {
+ 			return err
+ 		}
+-		if err := os.WriteFile(filepath.Join(dir, "zabaplint.prog.abap"), []byte(tsfront.RegistryCLIReport("zabaplint", names)), 0644); err != nil {
++		report, err := abap.Format(tsfront.RegistryCLIReport("zabaplint", names))
++		if err != nil {
++			return err
++		}
++		if err := os.WriteFile(filepath.Join(dir, "zabaplint.prog.abap"), []byte(report), 0644); err != nil {
+ 			return err
+ 		}
+ 		abs := absPath(dir)
+@@ -470,6 +490,25 @@ func copyMap(m map[string]string) map[string]string {
+ 	return out
+ }
+ 
++// formatSources runs tsfront-generated sources through the generated-ABAP
++// formatter in place, so auxiliary drivers and reports carry the same
++// indentation as the translated classes.
++func formatSources(sources map[string]string) error {
++	names := make([]string, 0, len(sources))
++	for name := range sources {
++		names = append(names, name)
++	}
++	sort.Strings(names)
++	for _, name := range names {
++		out, err := abap.Format(sources[name])
++		if err != nil {
++			return fmt.Errorf("%s: %w", name, err)
++		}
++		sources[name] = out
++	}
++	return nil
++}
++
+ func absPath(p string) string {
+ 	if abs, err := filepath.Abs(p); err == nil {
+ 		return abs
+diff --git a/hir/abap/emit.go b/hir/abap/emit.go
+index 3c515a3..0679b5c 100644
+--- a/hir/abap/emit.go
++++ b/hir/abap/emit.go
+@@ -91,7 +91,7 @@ func EmitNamed(p *hir.Program) (map[string]string, *hir.Names, error) {
+ 		e.traceCasts()
+ 	}
+ 	for file, src := range e.files {
+-		out, err := wrap(src)
++		out, err := Format(src)
+ 		if err != nil {
+ 			return nil, nil, fmt.Errorf("%s: %w", file, err)
+ 		}
+@@ -2137,42 +2137,6 @@ func (b *body) stmt(s *hir.Stmt) {
+ 	}
+ }
+ 
+-// wrap only splits outside literal tokens. Long strings are already chunked.
+-func wrap(src string) (string, error) {
+-	var out strings.Builder
+-	for _, line := range strings.Split(strings.TrimSuffix(src, "\n"), "\n") {
+-		for len(line) > 255 {
+-			quote := byte(0)
+-			cut := -1
+-			for i := 0; i < len(line) && i <= 240; i++ {
+-				c := line[i]
+-				if quote != 0 {
+-					if quote == '|' && c == '\\' {
+-						i++
+-					} else if c == quote {
+-						if quote != '|' && i+1 < len(line) && line[i+1] == quote {
+-							i++
+-						} else {
+-							quote = 0
+-						}
+-					}
+-				} else if c == '`' || c == '\'' || c == '|' {
+-					quote = c
+-				} else if c == ' ' {
+-					cut = i
+-				}
+-			}
+-			if cut <= 0 {
+-				return "", fmt.Errorf("unbreakable source line (%s bytes)", strconv.Itoa(len(line)))
+-			}
+-			out.WriteString(line[:cut] + "\n")
+-			line = strings.TrimLeft(line[cut:], " ")
+-		}
+-		out.WriteString(line + "\n")
+-	}
+-	return out.String(), nil
+-}
+-
+ // boxDynamic preserves identity and absence instead of boxing the ABI wrapper
+ // itself. Objects already represented as graph nodes flow through unchanged.
+ func (b *body) boxDynamic(n, a string, t hir.Type) {
+diff --git a/hir/abap/format.go b/hir/abap/format.go
+new file mode 100644
+index 0000000..6ef46ee
+--- /dev/null
++++ b/hir/abap/format.go
+@@ -0,0 +1,539 @@
++package abap
++
++import (
++	"fmt"
++	"strconv"
++	"strings"
++)
++
++// One fixed indentation style for generated ABAP, two spaces per block
++// level. Class headers and ENDCLASS sit at column zero; class sections two
++// spaces in and their declarations four; methods of a class implementation
++// two spaces in and their bodies four. WHEN clauses sit two spaces inside
++// CASE and their bodies two further; TRY bodies sit four spaces inside TRY,
++// CATCH and CLEANUP two, with their bodies two further. Report event headers
++// and FORMs start at column zero with two-space bodies. Closing statements
++// align with their openers. Full-line * comments stay at column zero;
++// keywords and statement periods inside literals, string templates and
++// comments are not statement structure.
++//
++// indent applies the style alone; Format applies it and wraps lines over the
++// 255 byte ABAP source limit, every wrapped line keeping the statement's
++// indentation and staying within the limit. Both operations are idempotent.
++
++const sourceLineLimit = 255
++
++// indent re-indents ABAP source with the fixed block style.
++func indent(src string) string {
++	f := &formatter{}
++	f.run(src)
++	return f.out.String()
++}
++
++// Format re-indents ABAP source and wraps lines over the 255 byte source
++// limit. It fails only on a line that cannot be broken outside a literal
++// within the limit.
++func Format(src string) (string, error) {
++	f := &formatter{}
++	f.run(src)
++	out := f.out.String()
++	var sb strings.Builder
++	sb.Grow(len(out) + len(out)/64)
++	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
++		if len(line) <= sourceLineLimit {
++			sb.WriteString(line)
++			sb.WriteByte('\n')
++			continue
++		}
++		if err := wrapLine(&sb, line); err != nil {
++			return "", err
++		}
++	}
++	return sb.String(), nil
++}
++
++type blockKind int
++
++const (
++	blkClassDef blockKind = iota
++	blkClassImpl
++	blkInterface
++	blkMethod
++	blkIf
++	blkCase
++	blkTry
++	blkLoop
++	blkWhile
++	blkDo
++	blkForm
++	blkEvent
++)
++
++// block is one open structure on the indentation stack. base is the
++// indentation of the statement that opened it.
++type block struct {
++	kind    blockKind
++	base    int
++	section bool // class definition or interface: past a SECTION header
++	whens   bool // CASE: past the first WHEN
++}
++
++type formatter struct {
++	stack      []block
++	out        strings.Builder
++	mid        bool // a statement is open across lines
++	stmtIndent int  // indentation of the open statement
++}
++
++func (f *formatter) run(src string) {
++	for _, line := range strings.Split(strings.TrimSuffix(src, "\n"), "\n") {
++		f.out.WriteString(f.process(line))
++		f.out.WriteByte('\n')
++	}
++}
++
++// piece is one statement's contribution to a physical line. fresh marks a
++// statement whose first word is on the line; start is its first word offset
++// (fresh pieces only) and end sits just past the terminating period, or at
++// the line end when the statement continues.
++type piece struct {
++	fresh bool
++	start int
++	end   int
++}
++
++type lineScan struct {
++	pieces       []piece
++	open         bool  // a statement is open at the line end
++	commentAt    int   // offset of the line comment, -1 when there is none
++	unterminated bool  // a literal is open at the line end
++	breaks       []int // offsets of spaces outside literals and comments
++}
++
++func (f *formatter) process(line string) string {
++	core := strings.TrimLeft(line, " \t")
++	if core == "" {
++		return ""
++	}
++	if core[0] == '*' {
++		return core // full-line comment: column zero, verbatim
++	}
++	wasMid := f.mid
++	sc := scanLine(line, wasMid)
++	lineIndent := -1
++	if wasMid {
++		lineIndent = f.stmtIndent
++	}
++	for _, p := range sc.pieces {
++		if !p.fresh {
++			continue
++		}
++		ind := f.apply(line[p.start:p.end])
++		if lineIndent < 0 {
++			lineIndent = ind
++		}
++		f.stmtIndent = ind
++	}
++	f.mid = sc.open
++	if lineIndent < 0 {
++		if wasMid {
++			lineIndent = f.stmtIndent
++		} else {
++			lineIndent = f.bodyIndent()
++		}
++	}
++	out := strings.Repeat(" ", lineIndent) + core
++	if sc.commentAt < 0 && !sc.unterminated {
++		out = strings.TrimRight(out, " \t")
++	}
++	return out
++}
++
++func (f *formatter) top() *block {
++	if len(f.stack) == 0 {
++		return nil
++	}
++	return &f.stack[len(f.stack)-1]
++}
++
++func (f *formatter) push(kind blockKind, base int) {
++	f.stack = append(f.stack, block{kind: kind, base: base})
++}
++
++// bodyIndent is the indentation of an ordinary statement in the innermost
++// open block.
++func (f *formatter) bodyIndent() int {
++	t := f.top()
++	if t == nil {
++		return 0
++	}
++	switch t.kind {
++	case blkClassDef, blkInterface:
++		if t.section {
++			return t.base + 4
++		}
++		return t.base + 2
++	case blkCase:
++		if t.whens {
++			return t.base + 4
++		}
++		return t.base + 2
++	case blkTry:
++		return t.base + 4
++	default:
++		return t.base + 2
++	}
++}
++
++// closeBlk pops the innermost block of one of the kinds and everything
++// above it, returning the popped block's base indentation. Without such a
++// block the statement is ordinary and indents with the innermost block.
++func (f *formatter) closeBlk(kinds ...blockKind) int {
++	for i := len(f.stack) - 1; i >= 0; i-- {
++		for _, k := range kinds {
++			if f.stack[i].kind == k {
++				base := f.stack[i].base
++				f.stack = f.stack[:i]
++				return base
++			}
++		}
++	}
++	return f.bodyIndent()
++}
++
++// closeProgramLevel pops open report event and FORM blocks; a class,
++// interface, FORM or event header always starts at column zero.
++func (f *formatter) closeProgramLevel() {
++	for len(f.stack) > 0 {
++		k := f.stack[len(f.stack)-1].kind
++		if k != blkForm && k != blkEvent {
++			break
++		}
++		f.stack = f.stack[:len(f.stack)-1]
++	}
++}
++
++// apply updates the block stack for one statement and returns its
++// indentation.
++func (f *formatter) apply(text string) int {
++	words := firstWords(text, 4)
++	if len(words) == 0 {
++		return f.bodyIndent()
++	}
++	for i, w := range words {
++		words[i] = strings.ToUpper(w)
++	}
++	body := f.bodyIndent()
++	switch words[0] {
++	case "CLASS":
++		if len(words) >= 3 && words[2] == "DEFINITION" {
++			if len(words) >= 4 && (words[3] == "DEFERRED" || words[3] == "LOAD") {
++				return body // forward declaration: no block, no ENDCLASS
++			}
++			f.closeProgramLevel()
++			f.push(blkClassDef, 0)
++			return 0
++		}
++		if len(words) >= 3 && words[2] == "IMPLEMENTATION" {
++			f.closeProgramLevel()
++			f.push(blkClassImpl, 0)
++			return 0
++		}
++		return body // CLASS ... FRIENDS and other declarations
++	case "INTERFACE":
++		if len(words) >= 4 && words[2] == "DEFINITION" && (words[3] == "LOAD" || words[3] == "DEFERRED") {
++			return body // forward declaration: no block
++		}
++		f.closeProgramLevel()
++		f.push(blkInterface, 0)
++		return 0
++	case "METHOD":
++		f.push(blkMethod, body)
++		return body
++	case "ENDMETHOD":
++		return f.closeBlk(blkMethod)
++	case "ENDCLASS":
++		return f.closeBlk(blkClassDef, blkClassImpl)
++	case "ENDINTERFACE":
++		return f.closeBlk(blkInterface)
++	case "IF":
++		f.push(blkIf, body)
++		return body
++	case "ELSEIF", "ELSE":
++		if t := f.top(); t != nil && t.kind == blkIf {
++			return t.base
++		}
++		return body
++	case "ENDIF":
++		return f.closeBlk(blkIf)
++	case "CASE":
++		f.push(blkCase, body)
++		return body
++	case "WHEN":
++		if t := f.top(); t != nil && t.kind == blkCase {
++			t.whens = true
++			return t.base + 2
++		}
++		return body
++	case "ENDCASE":
++		return f.closeBlk(blkCase)
++	case "TRY":
++		f.push(blkTry, body)
++		return body
++	case "CATCH", "CLEANUP":
++		if t := f.top(); t != nil && t.kind == blkTry {
++			return t.base + 2
++		}
++		return body
++	case "ENDTRY":
++		return f.closeBlk(blkTry)
++	case "LOOP":
++		f.push(blkLoop, body)
++		return body
++	case "ENDLOOP":
++		return f.closeBlk(blkLoop)
++	case "WHILE":
++		f.push(blkWhile, body)
++		return body
++	case "ENDWHILE":
++		return f.closeBlk(blkWhile)
++	case "DO":
++		f.push(blkDo, body)
++		return body
++	case "ENDDO":
++		return f.closeBlk(blkDo)
++	case "FORM":
++		f.closeProgramLevel()
++		f.push(blkForm, 0)
++		return 0
++	case "ENDFORM":
++		return f.closeBlk(blkForm)
++	}
++	if eventOpen(words) {
++		f.closeProgramLevel()
++		f.push(blkEvent, 0)
++		return 0
++	}
++	if len(words) >= 2 && words[1] == "SECTION" {
++		switch words[0] {
++		case "PUBLIC", "PROTECTED", "PRIVATE":
++			if t := f.top(); t != nil && (t.kind == blkClassDef || t.kind == blkInterface) {
++				t.section = true
++				return t.base + 2
++			}
++		}
++	}
++	return body
++}
++
++// eventOpen reports whether the statement opens a report event block.
++// Runtime GET statements are ordinary statements, never events.
++func eventOpen(words []string) bool {
++	switch words[0] {
++	case "INITIALIZATION", "START-OF-SELECTION", "END-OF-SELECTION", "TOP-OF-PAGE", "END-OF-PAGE":
++		return true
++	case "AT":
++		if len(words) >= 2 {
++			switch words[1] {
++			case "SELECTION-SCREEN", "LINE-SELECTION", "USER-COMMAND":
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func isWordByte(c byte) bool {
++	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
++}
++
++func isDigit(c byte) bool { return c >= '0' && c <= '9' }
++
++// firstWords returns the statement's first n words, uppercased later by the
++// caller. Word runs include hyphens so keywords such as START-OF-SELECTION
++// and CLASS-DATA stay one word.
++func firstWords(text string, n int) []string {
++	var words []string
++	in := false
++	start := -1
++	for i := 0; i < len(text) && len(words) < n; i++ {
++		if isWordByte(text[i]) {
++			if !in {
++				in = true
++				start = i
++			}
++			continue
++		}
++		if in {
++			words = append(words, strings.TrimRight(text[start:i], "-"))
++			in = false
++		}
++	}
++	if in && len(words) < n {
++		words = append(words, strings.TrimRight(text[start:], "-"))
++	}
++	return words
++}
++
++// scanLine splits one physical line into statement pieces, tracking literals,
++// string templates with their escapes and brace nesting, and line comments.
++// mid reports whether a statement was already open when the line started.
++func scanLine(line string, mid bool) lineScan {
++	var r lineScan
++	r.commentAt = -1
++	quote := byte(0)
++	var braces []int // open { per template level
++	comment := false
++	open := mid
++	start := -1 // first word offset of the open statement; -1 when continuing
++
++	flush := func(end int) {
++		if open {
++			r.pieces = append(r.pieces, piece{fresh: start >= 0, start: start, end: end})
++			open = false
++		}
++		start = -1
++	}
++
++	for i := 0; i < len(line); i++ {
++		c := line[i]
++		if comment {
++			continue
++		}
++		if quote == 0 && c == '"' {
++			r.commentAt = i
++			comment = true
++			continue
++		}
++		if quote != 0 {
++			switch {
++			case quote == '|' && c == '\\':
++				i++ // escaped character in the template
++			case quote == '|':
++				switch c {
++				case '{':
++					braces = append(braces, 1)
++				case '}':
++					if n := len(braces); n > 0 {
++						braces[n-1]--
++						if braces[n-1] == 0 {
++							braces = braces[:n-1]
++						}
++					}
++				case '|':
++					if n := len(braces); n > 0 && braces[n-1] > 0 {
++						braces = append(braces, 0) // template nested in { }
++					} else if n > 0 {
++						braces = braces[:n-1]
++						if len(braces) == 0 {
++							quote = 0
++						}
++					} else {
++						quote = 0
++					}
++				}
++			case c == quote:
++				if i+1 < len(line) && line[i+1] == quote {
++					i++ // doubled delimiter is an escaped one
++				} else {
++					quote = 0
++				}
++			}
++			continue
++		}
++		switch {
++		case c == ' ' || c == '\t':
++			r.breaks = append(r.breaks, i)
++		case isWordByte(c):
++			if !open {
++				open = true
++				start = i
++			}
++		case c == '.':
++			if i+1 < len(line) && isDigit(line[i+1]) {
++				break // decimal point inside a number
++			}
++			flush(i + 1)
++		}
++	}
++	flush(len(line))
++	r.open = open
++	r.unterminated = quote != 0
++	return r
++}
++
++// wrapLine writes one over-long line as several, keeping the statement's
++// indentation on every piece and each piece within the source limit.
++func wrapLine(sb *strings.Builder, line string) error {
++	indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
++	if indentLen == len(line) || line[indentLen] == '*' {
++		sb.WriteString(line) // full-line comment: nothing to wrap
++		sb.WriteByte('\n')
++		return nil
++	}
++	indent := line[:indentLen]
++	sc := scanLine(line, false)
++	end := len(line)
++	if sc.commentAt > 0 {
++		end = sc.commentAt // a trailing comment stays last
++	}
++	start := indentLen
++	for indentLen+len(line)-start > sourceLineLimit {
++		// The furthest break that keeps the piece within the limit.
++		best := -1
++		for _, p := range sc.breaks {
++			if p <= start || p >= end {
++				continue
++			}
++			if indentLen+p-start > sourceLineLimit {
++				break // breaks ascend
++			}
++			best = p
++		}
++		if best < 0 {
++			rest := line[start:]
++			if sc.commentAt >= 0 && start >= sc.commentAt {
++				// Only the comment remains: keep it, even when long.
++				sb.WriteString(indent)
++				sb.WriteString(rest)
++				sb.WriteByte('\n')
++				return nil
++			}
++			if sc.commentAt >= 0 && strings.TrimSpace(line[indentLen:sc.commentAt]) == "" {
++				// Comment-only line: keep it, even when long.
++				sb.WriteString(line)
++				sb.WriteByte('\n')
++				return nil
++			}
++			if start == indentLen && sc.commentAt > 0 && sc.commentAt <= sourceLineLimit {
++				// The comment alone pushes the line over: give it its own line.
++				sb.WriteString(strings.TrimRight(line[:sc.commentAt], " \t"))
++				sb.WriteByte('\n')
++				sb.WriteString(indent)
++				sb.WriteString(line[sc.commentAt:])
++				sb.WriteByte('\n')
++				return nil
++			}
++			return fmt.Errorf("unbreakable source line (%s bytes)", strconv.Itoa(len(line)))
++		}
++		if start == indentLen {
++			sb.WriteString(line[:best]) // the first piece carries the indent
++		} else {
++			sb.WriteString(indent)
++			sb.WriteString(line[start:best])
++		}
++		sb.WriteByte('\n')
++		start = best
++		for start < len(line) && (line[start] == ' ' || line[start] == '\t') {
++			start++
++		}
++	}
++	if start == indentLen {
++		sb.WriteString(line)
++	} else {
++		sb.WriteString(indent)
++		sb.WriteString(line[start:])
++	}
++	sb.WriteByte('\n')
++	return nil
++}
+diff --git a/hir/abap/format_test.go b/hir/abap/format_test.go
+new file mode 100644
+index 0000000..1406f9c
+--- /dev/null
++++ b/hir/abap/format_test.go
+@@ -0,0 +1,345 @@
++package abap
++
++import (
++	"strings"
++	"testing"
++)
++
++func checkIndent(t *testing.T, src, want string) {
++	t.Helper()
++	got := indent(src)
++	if got != want {
++		t.Fatalf("indent differs:\n--- got ---\n%s\n--- want ---\n%s", got, want)
++	}
++	if again := indent(got); again != got {
++		t.Fatalf("indent is not idempotent:\n--- first ---\n%s\n--- second ---\n%s", got, again)
++	}
++}
++
++func checkFormat(t *testing.T, src, want string) {
++	t.Helper()
++	got, err := Format(src)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got != want {
++		t.Fatalf("Format differs:\n--- got ---\n%s\n--- want ---\n%s", got, want)
++	}
++	again, err := Format(got)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if again != got {
++		t.Fatalf("Format is not idempotent:\n--- first ---\n%s\n--- second ---\n%s", got, again)
++	}
++	for _, line := range strings.Split(got, "\n") {
++		if len(line) > 255 {
++			t.Fatalf("Format line over 255 bytes (%d): %q", len(line), line)
++		}
++	}
++}
++
++func TestIndentClassLayout(t *testing.T) {
++	checkIndent(t,
++		"CLASS zcl_x DEFINITION PUBLIC CREATE PUBLIC.\n"+
++			"PUBLIC SECTION.\n"+
++			"DATA x TYPE i.\n"+
++			"CLASS-DATA y TYPE i.\n"+
++			"METHODS m.\n"+
++			"PROTECTED SECTION.\n"+
++			"PRIVATE SECTION.\n"+
++			"ENDCLASS.\n"+
++			"CLASS zcl_x IMPLEMENTATION.\n"+
++			"METHOD m.\n"+
++			"IF x = 1.\n"+
++			"x = 2.\n"+
++			"ELSEIF x = 3.\n"+
++			"x = 4.\n"+
++			"ELSE.\n"+
++			"x = 5.\n"+
++			"ENDIF.\n"+
++			"ENDMETHOD.\n"+
++			"ENDCLASS.\n",
++		"CLASS zcl_x DEFINITION PUBLIC CREATE PUBLIC.\n"+
++			"  PUBLIC SECTION.\n"+
++			"    DATA x TYPE i.\n"+
++			"    CLASS-DATA y TYPE i.\n"+
++			"    METHODS m.\n"+
++			"  PROTECTED SECTION.\n"+
++			"  PRIVATE SECTION.\n"+
++			"ENDCLASS.\n"+
++			"CLASS zcl_x IMPLEMENTATION.\n"+
++			"  METHOD m.\n"+
++			"    IF x = 1.\n"+
++			"      x = 2.\n"+
++			"    ELSEIF x = 3.\n"+
++			"      x = 4.\n"+
++			"    ELSE.\n"+
++			"      x = 5.\n"+
++			"    ENDIF.\n"+
++			"  ENDMETHOD.\n"+
++			"ENDCLASS.\n")
++}
++
++func TestIndentInterface(t *testing.T) {
++	checkIndent(t,
++		"INTERFACE zif_x PUBLIC.\n"+
++			"METHODS m.\n"+
++			"ENDINTERFACE.\n",
++		"INTERFACE zif_x PUBLIC.\n"+
++			"  METHODS m.\n"+
++			"ENDINTERFACE.\n")
++}
++
++func TestIndentCase(t *testing.T) {
++	checkIndent(t,
++		"CASE x.\n"+
++			"WHEN 1.\n"+
++			"y = 1.\n"+
++			"WHEN OTHERS.\n"+
++			"y = 2.\n"+
++			"ENDCASE.\n",
++		"CASE x.\n"+
++			"  WHEN 1.\n"+
++			"    y = 1.\n"+
++			"  WHEN OTHERS.\n"+
++			"    y = 2.\n"+
++			"ENDCASE.\n")
++}
++
++func TestIndentTry(t *testing.T) {
++	checkIndent(t,
++		"TRY.\n"+
++			"x = 1.\n"+
++			"CATCH cx_root INTO exc.\n"+
++			"x = 2.\n"+
++			"CLEANUP INTO exc2.\n"+
++			"x = 3.\n"+
++			"ENDTRY.\n",
++		"TRY.\n"+
++			"    x = 1.\n"+
++			"  CATCH cx_root INTO exc.\n"+
++			"    x = 2.\n"+
++			"  CLEANUP INTO exc2.\n"+
++			"    x = 3.\n"+
++			"ENDTRY.\n")
++}
++
++func TestIndentNestedBlocks(t *testing.T) {
++	checkIndent(t,
++		"CLASS zcl_x IMPLEMENTATION.\n"+
++			"METHOD m.\n"+
++			"LOOP AT t INTO w.\n"+
++			"CASE w.\n"+
++			"WHEN 1.\n"+
++			"TRY.\n"+
++			"x = 1.\n"+
++			"CATCH cx INTO e.\n"+
++			"x = 2.\n"+
++			"ENDTRY.\n"+
++			"WHEN 2.\n"+
++			"y = 1.\n"+
++			"ENDCASE.\n"+
++			"ENDLOOP.\n"+
++			"ENDMETHOD.\n"+
++			"ENDCLASS.\n",
++		"CLASS zcl_x IMPLEMENTATION.\n"+
++			"  METHOD m.\n"+
++			"    LOOP AT t INTO w.\n"+
++			"      CASE w.\n"+
++			"        WHEN 1.\n"+
++			"          TRY.\n"+
++			"              x = 1.\n"+
++			"            CATCH cx INTO e.\n"+
++			"              x = 2.\n"+
++			"          ENDTRY.\n"+
++			"        WHEN 2.\n"+
++			"          y = 1.\n"+
++			"      ENDCASE.\n"+
++			"    ENDLOOP.\n"+
++			"  ENDMETHOD.\n"+
++			"ENDCLASS.\n")
++}
++
++func TestIndentReportAndForms(t *testing.T) {
++	checkIndent(t,
++		"REPORT zprog.\n"+
++			"DATA x TYPE i.\n"+
++			"START-OF-SELECTION.\n"+
++			"x = 1.\n"+
++			"IF x > 0.\n"+
++			"WRITE / x.\n"+
++			"ENDIF.\n"+
++			"FORM f.\n"+
++			"x = 2.\n"+
++			"ENDFORM.\n"+
++			"FORM g.\n"+
++			"x = 3.\n"+
++			"ENDFORM.\n"+
++			"y = 4.\n",
++		"REPORT zprog.\n"+
++			"DATA x TYPE i.\n"+
++			"START-OF-SELECTION.\n"+
++			"  x = 1.\n"+
++			"  IF x > 0.\n"+
++			"    WRITE / x.\n"+
++			"  ENDIF.\n"+
++			"FORM f.\n"+
++			"  x = 2.\n"+
++			"ENDFORM.\n"+
++			"FORM g.\n"+
++			"  x = 3.\n"+
++			"ENDFORM.\n"+
++			"y = 4.\n")
++}
++
++func TestIndentForwardAndGet(t *testing.T) {
++	// A forward class declaration opens no block, and a runtime GET
++	// statement opens no report event.
++	checkIndent(t,
++		"CLASS lcl_x DEFINITION DEFERRED.\n"+
++			"START-OF-SELECTION.\n"+
++			"GET RUN TIME FIELD ts.\n"+
++			"WRITE / ts.\n",
++		"CLASS lcl_x DEFINITION DEFERRED.\n"+
++			"START-OF-SELECTION.\n"+
++			"  GET RUN TIME FIELD ts.\n"+
++			"  WRITE / ts.\n")
++}
++
++func TestIndentLiteralsAndComments(t *testing.T) {
++	checkIndent(t,
++		"START-OF-SELECTION.\n"+
++			"x = 'ENDIF.'. \" apparent keyword in a literal\n"+
++			"y = |CASE { z } WHEN '.'|.\n"+
++			"z = `TRY. CATCH cx.`.\n"+
++			"* full-line comment stays at column zero\n"+
++			"  w = 1.\n",
++		"START-OF-SELECTION.\n"+
++			"  x = 'ENDIF.'. \" apparent keyword in a literal\n"+
++			"  y = |CASE { z } WHEN '.'|.\n"+
++			"  z = `TRY. CATCH cx.`.\n"+
++			"* full-line comment stays at column zero\n"+
++			"  w = 1.\n")
++}
++
++func TestIndentEscapedDelimiters(t *testing.T) {
++	checkIndent(t,
++		"START-OF-SELECTION.\n"+
++			"x = 'it''s ENDIF.'. y = 2.\n"+
++			"z = |a \\| b|. w = 3.\n"+
++			"v = `a``ENDCLASS.`.\n",
++		"START-OF-SELECTION.\n"+
++			"  x = 'it''s ENDIF.'. y = 2.\n"+
++			"  z = |a \\| b|. w = 3.\n"+
++			"  v = `a``ENDCLASS.`.\n")
++}
++
++func TestIndentMultipleStatementsOneLine(t *testing.T) {
++	checkIndent(t,
++		"START-OF-SELECTION.\n"+
++			"IF x = 1. y = 2. ENDIF.\n"+
++			"z = 3.\n",
++		"START-OF-SELECTION.\n"+
++			"  IF x = 1. y = 2. ENDIF.\n"+
++			"  z = 3.\n")
++}
++
++func TestIndentOpenStatementAcrossLines(t *testing.T) {
++	checkIndent(t,
++		"START-OF-SELECTION.\n"+
++			"IF x = 1. y = 2.\n"+
++			"z = 3.\n"+
++			"ENDIF.\n"+
++			"w = 4.\n",
++		"START-OF-SELECTION.\n"+
++			"  IF x = 1. y = 2.\n"+
++			"    z = 3.\n"+
++			"  ENDIF.\n"+
++			"  w = 4.\n")
++}
++
++func TestIndentContinuationKeepsStatementIndent(t *testing.T) {
++	checkIndent(t,
++		"CLASS zcl_x IMPLEMENTATION.\n"+
++			"METHOD m.\n"+
++			"result = xsdbool( t3 = 32\n"+
++			"OR t3 = 46\n"+
++			").\n"+
++			"z = 1.\n"+
++			"ENDMETHOD.\n"+
++			"ENDCLASS.\n",
++		"CLASS zcl_x IMPLEMENTATION.\n"+
++			"  METHOD m.\n"+
++			"    result = xsdbool( t3 = 32\n"+
++			"    OR t3 = 46\n"+
++			"    ).\n"+
++			"    z = 1.\n"+
++			"  ENDMETHOD.\n"+
++			"ENDCLASS.\n")
++}
++
++func TestFormatWrapsLongLines(t *testing.T) {
++	long := strings.Repeat("word ", 60) + "."
++	src := "START-OF-SELECTION.\n  " + long + "\n  z = 1.\n"
++	got, err := Format(src)
++	if err != nil {
++		t.Fatal(err)
++	}
++	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
++	if len(lines) < 3 {
++		t.Fatalf("long line not wrapped: %q", got)
++	}
++	for _, line := range lines {
++		if len(line) > 255 {
++			t.Fatalf("wrapped line over 255 bytes (%d): %q", len(line), line)
++		}
++	}
++	// The wrapped statement keeps its indentation and its content.
++	joined := strings.Join(lines[1:3], " ")
++	if !strings.HasPrefix(joined, "  word ") || !strings.HasSuffix(joined, ".") {
++		t.Fatalf("wrap lost the statement indent or content: %q", joined)
++	}
++	if lines[3] != "  z = 1." {
++		t.Fatalf("following line lost its indent: %q", lines[3])
++	}
++	again, err := Format(got)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if again != got {
++		t.Fatal("Format is not idempotent")
++	}
++}
++
++func TestFormatUnbreakableLine(t *testing.T) {
++	if _, err := Format(strings.Repeat("x", 300) + ".\n"); err == nil {
++		t.Fatal("missing error for an unbreakable source line")
++	}
++}
++
++func TestIndentEmittedFixtures(t *testing.T) {
++	// Every emitted fixture file is indented, within the line limit and
++	// stable under a second pass.
++	for _, f := range fixtures() {
++		t.Run(f.name, func(t *testing.T) {
++			files, err := Emit(f.p)
++			if err != nil {
++				t.Fatal(err)
++			}
++			for name, src := range files {
++				for _, line := range strings.Split(src, "\n") {
++					if len(line) > 255 {
++						t.Fatalf("%s: long line", name)
++					}
++				}
++				if got, err := Format(src); err != nil || got != src {
++					t.Fatalf("%s: emitted source is not Format-stable: %v", name, err)
++				}
++				if got := indent(src); got != src {
++					t.Fatalf("%s: emitted source is not indent-stable", name)
++				}
++			}
++		})
++	}
++}
+diff --git a/hir/abap/membership_test.go b/hir/abap/membership_test.go
+index 7d25fab..fbf9f4d 100644
+--- a/hir/abap/membership_test.go
++++ b/hir/abap/membership_test.go
+@@ -49,7 +49,7 @@ func TestConstantSetHas(t *testing.T) {
+ 	lexer := files[names.Get("Lexer")+".clas.abap"]
+ 	split := lexer[strings.Index(lexer, "METHOD "+names.Get("member.isSplit")):]
+ 	split = split[:strings.Index(split, "ENDMETHOD.")]
+-	if !strings.Contains(split, " = 32\nOR ") || !strings.Contains(split, " = 46\nOR ") || !strings.Contains(split, " = 10\n).") {
++	if !strings.Contains(split, " = 32\n    OR ") || !strings.Contains(split, " = 46\n    OR ") || !strings.Contains(split, " = 10\n    ).") {
+ 		t.Fatal("constant set has() is not a comparison chain:\n" + split)
+ 	}
+ 	if strings.Contains(split, "->has(") || strings.Contains(split, names.Get("member.splits")) {
+diff --git a/hir/abap/testdata/global_definitions_v750.txt b/hir/abap/testdata/global_definitions_v750.txt
+index 595536c..84f3c05 100644
+--- a/hir/abap/testdata/global_definitions_v750.txt
++++ b/hir/abap/testdata/global_definitions_v750.txt
+@@ -1,394 +1,394 @@
+ z_abstractread_8ebec87d7f365c.clas.abap
+ CLASS z_abstractread_8ebec87d7f365c DEFINITION PUBLIC ABSTRACT CREATE PUBLIC.
+-PUBLIC SECTION.
+-INTERFACES z_readable_bf56ee2fe3345c.
+-METHODS z_member_read_59b6b0bf4d78d2 ABSTRACT RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    INTERFACES z_readable_bf56ee2fe3345c.
++    METHODS z_member_read_59b6b0bf4d78d2 ABSTRACT RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_base_7b47361aad19bb.clas.abap
+ CLASS z_base_7b47361aad19bb DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-METHODS z_member_value_7595a45cb12c0f RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    METHODS z_member_value_7595a45cb12c0f RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_collection_f_24b4cd4887dc68.clas.abap
+ CLASS z_collection_f_24b4cd4887dc68 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
+-CLASS-METHODS z_member_explo_697757acd09486 RETURNING VALUE(result) TYPE abap_bool.
+-CLASS-METHODS z_member_extra_7da18ebc284b8c RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
++    CLASS-METHODS z_member_explo_697757acd09486 RETURNING VALUE(result) TYPE abap_bool.
++    CLASS-METHODS z_member_extra_7da18ebc284b8c RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_derived_10809b749b011a.clas.abap
+ CLASS z_derived_10809b749b011a DEFINITION PUBLIC INHERITING FROM z_base_7b47361aad19bb CREATE PUBLIC.
+-PUBLIC SECTION.
+-DATA z_member_n_c1ff4e7cef4f79 TYPE i.
+-METHODS constructor IMPORTING z_param_p_7a4f9874d42c75 TYPE i.
+-METHODS z_member_value_7595a45cb12c0f REDEFINITION.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    DATA z_member_n_c1ff4e7cef4f79 TYPE i.
++    METHODS constructor IMPORTING z_param_p_7a4f9874d42c75 TYPE i.
++    METHODS z_member_value_7595a45cb12c0f REDEFINITION.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_exception_fi_8d11a2cf8240a7.clas.abap
+ CLASS z_exception_fi_8d11a2cf8240a7 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_exception_st_fa837731be5acf.clas.abap
+ CLASS z_exception_st_fa837731be5acf DEFINITION PUBLIC INHERITING FROM cx_no_check CREATE PUBLIC.
+-PUBLIC SECTION.
+-DATA payload TYPE string.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    DATA payload TYPE string.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_inlbase_b52fcd354508ee.clas.abap
+ CLASS z_inlbase_b52fcd354508ee DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-METHODS z_member_val_6490c08c033857 RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    METHODS z_member_val_6490c08c033857 RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_inlcounter_03bada14f1f721.clas.abap
+ CLASS z_inlcounter_03bada14f1f721 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-DATA z_member_n_c1ff4e7cef4f79 TYPE i.
+-DATA z_member_log_7b3c7cc9234d99 TYPE i.
+-METHODS z_member_cur_2989a8bacb2dd4 RETURNING VALUE(result) TYPE i.
+-METHODS z_member_next_a389cab76f79f4 RETURNING VALUE(result) TYPE i.
+-METHODS z_member_pair_43851a2470e3e0 IMPORTING z_param_a_e1e38fa8a20539 TYPE i z_param_b_d0cf320cdbfa49 TYPE i RETURNING VALUE(result) TYPE i.
+-METHODS z_member_bump_f8fe9036201247 IMPORTING z_param_k_49304ba90d1dcb TYPE i.
+-METHODS z_member_me_46661d4057b2f2 RETURNING VALUE(result) TYPE REF TO z_inlcounter_03bada14f1f721.
+-METHODS z_member_fact_92ae39f6dffbfb IMPORTING z_param_k_49304ba90d1dcb TYPE i RETURNING VALUE(result) TYPE i.
+-METHODS z_member_shado_010d685803a817 IMPORTING z_param_a_e1e38fa8a20539 TYPE i RETURNING VALUE(result) TYPE i.
+-METHODS z_member_late_cd6a94800cbdd8 IMPORTING z_param_k_49304ba90d1dcb TYPE i RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    DATA z_member_n_c1ff4e7cef4f79 TYPE i.
++    DATA z_member_log_7b3c7cc9234d99 TYPE i.
++    METHODS z_member_cur_2989a8bacb2dd4 RETURNING VALUE(result) TYPE i.
++    METHODS z_member_next_a389cab76f79f4 RETURNING VALUE(result) TYPE i.
++    METHODS z_member_pair_43851a2470e3e0 IMPORTING z_param_a_e1e38fa8a20539 TYPE i z_param_b_d0cf320cdbfa49 TYPE i RETURNING VALUE(result) TYPE i.
++    METHODS z_member_bump_f8fe9036201247 IMPORTING z_param_k_49304ba90d1dcb TYPE i.
++    METHODS z_member_me_46661d4057b2f2 RETURNING VALUE(result) TYPE REF TO z_inlcounter_03bada14f1f721.
++    METHODS z_member_fact_92ae39f6dffbfb IMPORTING z_param_k_49304ba90d1dcb TYPE i RETURNING VALUE(result) TYPE i.
++    METHODS z_member_shado_010d685803a817 IMPORTING z_param_a_e1e38fa8a20539 TYPE i RETURNING VALUE(result) TYPE i.
++    METHODS z_member_late_cd6a94800cbdd8 IMPORTING z_param_k_49304ba90d1dcb TYPE i RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_inline_fixtu_40cc22c093faea.clas.abap
+ CLASS z_inline_fixtu_40cc22c093faea DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_inlsub_2e41bc734c8ce9.clas.abap
+ CLASS z_inlsub_2e41bc734c8ce9 DEFINITION PUBLIC INHERITING FROM z_inlbase_b52fcd354508ee CREATE PUBLIC.
+-PUBLIC SECTION.
+-METHODS z_member_val_6490c08c033857 REDEFINITION.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    METHODS z_member_val_6490c08c033857 REDEFINITION.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_instance_fix_f92337c1a24612.clas.abap
+ CLASS z_instance_fix_f92337c1a24612 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_interface_fi_857a17f1cb06b4.clas.abap
+ CLASS z_interface_fi_857a17f1cb06b4 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_leaf_b83382a973db8e.clas.abap
+ CLASS z_leaf_b83382a973db8e DEFINITION PUBLIC INHERITING FROM z_middle_d93006ec2e4339 CREATE PUBLIC.
+-PUBLIC SECTION.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_middle_d93006ec2e4339.clas.abap
+ CLASS z_middle_d93006ec2e4339 DEFINITION PUBLIC INHERITING FROM z_root_44cb005ee2e65d CREATE PUBLIC.
+-PUBLIC SECTION.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_optional_fix_0d8177d2e4274c.clas.abap
+ CLASS z_optional_fix_0d8177d2e4274c DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_optionalobje_29dc64d120c317.clas.abap
+ CLASS z_optionalobje_29dc64d120c317 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_reader_d8554253f56d58.clas.abap
+ CLASS z_reader_d8554253f56d58 DEFINITION PUBLIC INHERITING FROM z_abstractread_8ebec87d7f365c CREATE PUBLIC.
+-PUBLIC SECTION.
+-METHODS z_member_read_59b6b0bf4d78d2 REDEFINITION.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    METHODS z_member_read_59b6b0bf4d78d2 REDEFINITION.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_root_44cb005ee2e65d.clas.abap
+ CLASS z_root_44cb005ee2e65d DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_arra_59ccfd100c9888.clas.abap
+ CLASS z_runtime_arra_59ccfd100c9888 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-TYPES items_type TYPE STANDARD TABLE OF i WITH DEFAULT KEY.
+-DATA items TYPE items_type.
+-METHODS reverse RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-METHODS push IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE i.
+-METHODS unshift IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE i.
+-METHODS length RETURNING VALUE(result) TYPE i.
+-METHODS concat IMPORTING p0 TYPE REF TO z_runtime_arra_59ccfd100c9888 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-METHODS slice0 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-METHODS slice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-METHODS slice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-METHODS splice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-METHODS splice1_view IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-METHODS splice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-METHODS splice3 IMPORTING p0 TYPE i p1 TYPE i p2 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-METHODS pop RETURNING VALUE(result) TYPE REF TO z_runtime_opti_6c43db715f35c9.
+-METHODS shift RETURNING VALUE(result) TYPE REF TO z_runtime_opti_6c43db715f35c9.
+-METHODS indexOf IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE i.
+-METHODS includes IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE abap_bool.
+-METHODS join IMPORTING p0 TYPE REF TO z_runtime_opti_4ba3bdccd169bb RETURNING VALUE(result) TYPE string.
+-METHODS get IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_opti_6c43db715f35c9.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    TYPES items_type TYPE STANDARD TABLE OF i WITH DEFAULT KEY.
++    DATA items TYPE items_type.
++    METHODS reverse RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++    METHODS push IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE i.
++    METHODS unshift IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE i.
++    METHODS length RETURNING VALUE(result) TYPE i.
++    METHODS concat IMPORTING p0 TYPE REF TO z_runtime_arra_59ccfd100c9888 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++    METHODS slice0 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++    METHODS slice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++    METHODS slice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++    METHODS splice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++    METHODS splice1_view IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++    METHODS splice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++    METHODS splice3 IMPORTING p0 TYPE i p1 TYPE i p2 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++    METHODS pop RETURNING VALUE(result) TYPE REF TO z_runtime_opti_6c43db715f35c9.
++    METHODS shift RETURNING VALUE(result) TYPE REF TO z_runtime_opti_6c43db715f35c9.
++    METHODS indexOf IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE i.
++    METHODS includes IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE abap_bool.
++    METHODS join IMPORTING p0 TYPE REF TO z_runtime_opti_4ba3bdccd169bb RETURNING VALUE(result) TYPE string.
++    METHODS get IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_opti_6c43db715f35c9.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_arra_8ecd6afe19e0a5.clas.abap
+ CLASS z_runtime_arra_8ecd6afe19e0a5 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-TYPES items_type TYPE STANDARD TABLE OF string WITH DEFAULT KEY.
+-DATA items TYPE items_type.
+-METHODS reverse RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-METHODS push IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE i.
+-METHODS unshift IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE i.
+-METHODS length RETURNING VALUE(result) TYPE i.
+-METHODS concat IMPORTING p0 TYPE REF TO z_runtime_arra_8ecd6afe19e0a5 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-METHODS slice0 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-METHODS slice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-METHODS slice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-METHODS splice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-METHODS splice1_view IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-METHODS splice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-METHODS splice3 IMPORTING p0 TYPE i p1 TYPE i p2 TYPE string RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-METHODS pop RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4ba3bdccd169bb.
+-METHODS shift RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4ba3bdccd169bb.
+-METHODS indexOf IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE i.
+-METHODS includes IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE abap_bool.
+-METHODS join IMPORTING p0 TYPE REF TO z_runtime_opti_4ba3bdccd169bb RETURNING VALUE(result) TYPE string.
+-METHODS get IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4ba3bdccd169bb.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    TYPES items_type TYPE STANDARD TABLE OF string WITH DEFAULT KEY.
++    DATA items TYPE items_type.
++    METHODS reverse RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++    METHODS push IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE i.
++    METHODS unshift IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE i.
++    METHODS length RETURNING VALUE(result) TYPE i.
++    METHODS concat IMPORTING p0 TYPE REF TO z_runtime_arra_8ecd6afe19e0a5 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++    METHODS slice0 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++    METHODS slice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++    METHODS slice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++    METHODS splice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++    METHODS splice1_view IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++    METHODS splice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++    METHODS splice3 IMPORTING p0 TYPE i p1 TYPE i p2 TYPE string RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++    METHODS pop RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4ba3bdccd169bb.
++    METHODS shift RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4ba3bdccd169bb.
++    METHODS indexOf IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE i.
++    METHODS includes IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE abap_bool.
++    METHODS join IMPORTING p0 TYPE REF TO z_runtime_opti_4ba3bdccd169bb RETURNING VALUE(result) TYPE string.
++    METHODS get IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4ba3bdccd169bb.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_arra_c22708faf2e354.clas.abap
+ CLASS z_runtime_arra_c22708faf2e354 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-TYPES items_type TYPE STANDARD TABLE OF REF TO object WITH DEFAULT KEY.
+-DATA items TYPE items_type.
+-METHODS reverse RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
+-METHODS push IMPORTING p0 TYPE REF TO object RETURNING VALUE(result) TYPE i.
+-METHODS unshift IMPORTING p0 TYPE REF TO object RETURNING VALUE(result) TYPE i.
+-METHODS length RETURNING VALUE(result) TYPE i.
+-METHODS concat IMPORTING p0 TYPE REF TO z_runtime_arra_c22708faf2e354 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
+-METHODS slice0 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
+-METHODS slice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
+-METHODS slice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
+-METHODS splice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
+-METHODS splice1_view IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
+-METHODS splice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
+-METHODS splice3 IMPORTING p0 TYPE i p1 TYPE i p2 TYPE REF TO object RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
+-METHODS pop RETURNING VALUE(result) TYPE REF TO object.
+-METHODS shift RETURNING VALUE(result) TYPE REF TO object.
+-METHODS indexOf IMPORTING p0 TYPE REF TO object RETURNING VALUE(result) TYPE i.
+-METHODS includes IMPORTING p0 TYPE REF TO object RETURNING VALUE(result) TYPE abap_bool.
+-METHODS get IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO object.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    TYPES items_type TYPE STANDARD TABLE OF REF TO object WITH DEFAULT KEY.
++    DATA items TYPE items_type.
++    METHODS reverse RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
++    METHODS push IMPORTING p0 TYPE REF TO object RETURNING VALUE(result) TYPE i.
++    METHODS unshift IMPORTING p0 TYPE REF TO object RETURNING VALUE(result) TYPE i.
++    METHODS length RETURNING VALUE(result) TYPE i.
++    METHODS concat IMPORTING p0 TYPE REF TO z_runtime_arra_c22708faf2e354 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
++    METHODS slice0 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
++    METHODS slice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
++    METHODS slice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
++    METHODS splice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
++    METHODS splice1_view IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
++    METHODS splice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
++    METHODS splice3 IMPORTING p0 TYPE i p1 TYPE i p2 TYPE REF TO object RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
++    METHODS pop RETURNING VALUE(result) TYPE REF TO object.
++    METHODS shift RETURNING VALUE(result) TYPE REF TO object.
++    METHODS indexOf IMPORTING p0 TYPE REF TO object RETURNING VALUE(result) TYPE i.
++    METHODS includes IMPORTING p0 TYPE REF TO object RETURNING VALUE(result) TYPE abap_bool.
++    METHODS get IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO object.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_arra_f39560c658f841.clas.abap
+ CLASS z_runtime_arra_f39560c658f841 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-TYPES items_type TYPE STANDARD TABLE OF int8 WITH DEFAULT KEY.
+-DATA items TYPE items_type.
+-METHODS reverse RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
+-METHODS push IMPORTING p0 TYPE int8 RETURNING VALUE(result) TYPE i.
+-METHODS unshift IMPORTING p0 TYPE int8 RETURNING VALUE(result) TYPE i.
+-METHODS length RETURNING VALUE(result) TYPE i.
+-METHODS concat IMPORTING p0 TYPE REF TO z_runtime_arra_f39560c658f841 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
+-METHODS slice0 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
+-METHODS slice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
+-METHODS slice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
+-METHODS splice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
+-METHODS splice1_view IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
+-METHODS splice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
+-METHODS splice3 IMPORTING p0 TYPE i p1 TYPE i p2 TYPE int8 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
+-METHODS pop RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4a236cd5714dd3.
+-METHODS shift RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4a236cd5714dd3.
+-METHODS indexOf IMPORTING p0 TYPE int8 RETURNING VALUE(result) TYPE i.
+-METHODS includes IMPORTING p0 TYPE int8 RETURNING VALUE(result) TYPE abap_bool.
+-METHODS join IMPORTING p0 TYPE REF TO z_runtime_opti_4ba3bdccd169bb RETURNING VALUE(result) TYPE string.
+-METHODS get IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4a236cd5714dd3.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    TYPES items_type TYPE STANDARD TABLE OF int8 WITH DEFAULT KEY.
++    DATA items TYPE items_type.
++    METHODS reverse RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
++    METHODS push IMPORTING p0 TYPE int8 RETURNING VALUE(result) TYPE i.
++    METHODS unshift IMPORTING p0 TYPE int8 RETURNING VALUE(result) TYPE i.
++    METHODS length RETURNING VALUE(result) TYPE i.
++    METHODS concat IMPORTING p0 TYPE REF TO z_runtime_arra_f39560c658f841 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
++    METHODS slice0 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
++    METHODS slice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
++    METHODS slice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
++    METHODS splice1 IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
++    METHODS splice1_view IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
++    METHODS splice2 IMPORTING p0 TYPE i p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
++    METHODS splice3 IMPORTING p0 TYPE i p1 TYPE i p2 TYPE int8 RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
++    METHODS pop RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4a236cd5714dd3.
++    METHODS shift RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4a236cd5714dd3.
++    METHODS indexOf IMPORTING p0 TYPE int8 RETURNING VALUE(result) TYPE i.
++    METHODS includes IMPORTING p0 TYPE int8 RETURNING VALUE(result) TYPE abap_bool.
++    METHODS join IMPORTING p0 TYPE REF TO z_runtime_opti_4ba3bdccd169bb RETURNING VALUE(result) TYPE string.
++    METHODS get IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4a236cd5714dd3.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_map__294b9108fab6db.clas.abap
+ CLASS z_runtime_map__294b9108fab6db DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-TYPES: BEGIN OF entry, k TYPE REF TO z_collection_f_24b4cd4887dc68, v TYPE int8, END OF entry.
+-TYPES entries_type TYPE STANDARD TABLE OF entry WITH DEFAULT KEY.
+-DATA entries TYPE entries_type.
+-METHODS size RETURNING VALUE(result) TYPE i.
+-METHODS has IMPORTING p0 TYPE REF TO z_collection_f_24b4cd4887dc68 RETURNING VALUE(result) TYPE abap_bool.
+-METHODS set IMPORTING p0 TYPE REF TO z_collection_f_24b4cd4887dc68 p1 TYPE int8 RETURNING VALUE(result) TYPE REF TO z_runtime_map__294b9108fab6db.
+-METHODS get IMPORTING p0 TYPE REF TO z_collection_f_24b4cd4887dc68 RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4a236cd5714dd3.
+-METHODS values RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
+-METHODS keys RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    TYPES: BEGIN OF entry, k TYPE REF TO z_collection_f_24b4cd4887dc68, v TYPE int8, END OF entry.
++    TYPES entries_type TYPE STANDARD TABLE OF entry WITH DEFAULT KEY.
++    DATA entries TYPE entries_type.
++    METHODS size RETURNING VALUE(result) TYPE i.
++    METHODS has IMPORTING p0 TYPE REF TO z_collection_f_24b4cd4887dc68 RETURNING VALUE(result) TYPE abap_bool.
++    METHODS set IMPORTING p0 TYPE REF TO z_collection_f_24b4cd4887dc68 p1 TYPE int8 RETURNING VALUE(result) TYPE REF TO z_runtime_map__294b9108fab6db.
++    METHODS get IMPORTING p0 TYPE REF TO z_collection_f_24b4cd4887dc68 RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4a236cd5714dd3.
++    METHODS values RETURNING VALUE(result) TYPE REF TO z_runtime_arra_f39560c658f841.
++    METHODS keys RETURNING VALUE(result) TYPE REF TO z_runtime_arra_c22708faf2e354.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_map__bdc9cedddb3dfe.clas.abap
+ CLASS z_runtime_map__bdc9cedddb3dfe DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-TYPES: BEGIN OF entry, k TYPE string, v TYPE i, END OF entry.
+-TYPES entries_type TYPE STANDARD TABLE OF entry WITH DEFAULT KEY.
+-DATA entries TYPE entries_type.
+-METHODS size RETURNING VALUE(result) TYPE i.
+-METHODS has IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE abap_bool.
+-METHODS set IMPORTING p0 TYPE string p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_map__bdc9cedddb3dfe.
+-METHODS get IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE REF TO z_runtime_opti_6c43db715f35c9.
+-METHODS values RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-METHODS keys RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    TYPES: BEGIN OF entry, k TYPE string, v TYPE i, END OF entry.
++    TYPES entries_type TYPE STANDARD TABLE OF entry WITH DEFAULT KEY.
++    DATA entries TYPE entries_type.
++    METHODS size RETURNING VALUE(result) TYPE i.
++    METHODS has IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE abap_bool.
++    METHODS set IMPORTING p0 TYPE string p1 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_map__bdc9cedddb3dfe.
++    METHODS get IMPORTING p0 TYPE string RETURNING VALUE(result) TYPE REF TO z_runtime_opti_6c43db715f35c9.
++    METHODS values RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++    METHODS keys RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_map__c61ab32dd6a58d.clas.abap
+ CLASS z_runtime_map__c61ab32dd6a58d DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-TYPES: BEGIN OF entry, k TYPE i, v TYPE string, END OF entry.
+-TYPES entries_type TYPE STANDARD TABLE OF entry WITH DEFAULT KEY.
+-DATA entries TYPE entries_type.
+-METHODS size RETURNING VALUE(result) TYPE i.
+-METHODS has IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE abap_bool.
+-METHODS set IMPORTING p0 TYPE i p1 TYPE string RETURNING VALUE(result) TYPE REF TO z_runtime_map__c61ab32dd6a58d.
+-METHODS get IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4ba3bdccd169bb.
+-METHODS values RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
+-METHODS keys RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    TYPES: BEGIN OF entry, k TYPE i, v TYPE string, END OF entry.
++    TYPES entries_type TYPE STANDARD TABLE OF entry WITH DEFAULT KEY.
++    DATA entries TYPE entries_type.
++    METHODS size RETURNING VALUE(result) TYPE i.
++    METHODS has IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE abap_bool.
++    METHODS set IMPORTING p0 TYPE i p1 TYPE string RETURNING VALUE(result) TYPE REF TO z_runtime_map__c61ab32dd6a58d.
++    METHODS get IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_opti_4ba3bdccd169bb.
++    METHODS values RETURNING VALUE(result) TYPE REF TO z_runtime_arra_8ecd6afe19e0a5.
++    METHODS keys RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_opti_4a236cd5714dd3.clas.abap
+ CLASS z_runtime_opti_4a236cd5714dd3 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-DATA value TYPE int8.
+-DATA has TYPE abap_bool.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    DATA value TYPE int8.
++    DATA has TYPE abap_bool.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_opti_4ba3bdccd169bb.clas.abap
+ CLASS z_runtime_opti_4ba3bdccd169bb DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-DATA value TYPE string.
+-DATA has TYPE abap_bool.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    DATA value TYPE string.
++    DATA has TYPE abap_bool.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_opti_6c43db715f35c9.clas.abap
+ CLASS z_runtime_opti_6c43db715f35c9 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-DATA value TYPE i.
+-DATA has TYPE abap_bool.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    DATA value TYPE i.
++    DATA has TYPE abap_bool.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_opti_7f2541396f4337.clas.abap
+ CLASS z_runtime_opti_7f2541396f4337 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-DATA value TYPE abap_bool.
+-DATA has TYPE abap_bool.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    DATA value TYPE abap_bool.
++    DATA has TYPE abap_bool.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_opti_8df4f98f9a3a52.clas.abap
+ CLASS z_runtime_opti_8df4f98f9a3a52 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-DATA value TYPE f.
+-DATA has TYPE abap_bool.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    DATA value TYPE f.
++    DATA has TYPE abap_bool.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_runtime_set__edc1f1305a34c6.clas.abap
+ CLASS z_runtime_set__edc1f1305a34c6 DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-TYPES: BEGIN OF entry, k TYPE i, v TYPE abap_bool, END OF entry.
+-TYPES entries_type TYPE STANDARD TABLE OF entry WITH DEFAULT KEY.
+-DATA entries TYPE entries_type.
+-METHODS size RETURNING VALUE(result) TYPE i.
+-METHODS has IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE abap_bool.
+-METHODS add IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_set__edc1f1305a34c6.
+-METHODS fromArray IMPORTING p0 TYPE REF TO z_runtime_arra_59ccfd100c9888 RETURNING VALUE(result) TYPE REF TO z_runtime_set__edc1f1305a34c6.
+-METHODS copy IMPORTING p0 TYPE REF TO z_runtime_set__edc1f1305a34c6 RETURNING VALUE(result) TYPE REF TO z_runtime_set__edc1f1305a34c6.
+-METHODS delete IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE abap_bool.
+-METHODS values RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    TYPES: BEGIN OF entry, k TYPE i, v TYPE abap_bool, END OF entry.
++    TYPES entries_type TYPE STANDARD TABLE OF entry WITH DEFAULT KEY.
++    DATA entries TYPE entries_type.
++    METHODS size RETURNING VALUE(result) TYPE i.
++    METHODS has IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE abap_bool.
++    METHODS add IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE REF TO z_runtime_set__edc1f1305a34c6.
++    METHODS fromArray IMPORTING p0 TYPE REF TO z_runtime_arra_59ccfd100c9888 RETURNING VALUE(result) TYPE REF TO z_runtime_set__edc1f1305a34c6.
++    METHODS copy IMPORTING p0 TYPE REF TO z_runtime_set__edc1f1305a34c6 RETURNING VALUE(result) TYPE REF TO z_runtime_set__edc1f1305a34c6.
++    METHODS delete IMPORTING p0 TYPE i RETURNING VALUE(result) TYPE abap_bool.
++    METHODS values RETURNING VALUE(result) TYPE REF TO z_runtime_arra_59ccfd100c9888.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_sibling_6c09e23e480794.clas.abap
+ CLASS z_sibling_6c09e23e480794 DEFINITION PUBLIC INHERITING FROM z_root_44cb005ee2e65d CREATE PUBLIC.
+-PUBLIC SECTION.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_thrower_737e56c2e5a9db.clas.abap
+ CLASS z_thrower_737e56c2e5a9db DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-CLASS-METHODS z_member_boom_135f0b330edc0b RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    CLASS-METHODS z_member_boom_135f0b330edc0b RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
+ z_virtual_fixt_a960646a5fe1fd.clas.abap
+ CLASS z_virtual_fixt_a960646a5fe1fd DEFINITION PUBLIC CREATE PUBLIC.
+-PUBLIC SECTION.
+-CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
+-PROTECTED SECTION.
+-PRIVATE SECTION.
++  PUBLIC SECTION.
++    CLASS-METHODS z_member_run_71be1bca84374a RETURNING VALUE(result) TYPE i.
++  PROTECTED SECTION.
++  PRIVATE SECTION.
+ ENDCLASS.
+ 
