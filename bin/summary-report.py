@@ -48,6 +48,8 @@ NAMES = {
     "custom-swift15-i7-claude": ("Swift 1.5 IQ3_S, Strata (i7)", "claude"),
     "custom-qwen4-i7-claude": ("Qwen4-35B-A3B Q4_K_XL, Strata (i7)", "claude"),
     "custom-swift-qwen4-i7-claude": ("Swift-Qwen4-35B-A3B Q4_K_XL, Strata (i7)", "claude"),
+    "custom-venus35-mi50-claude": ("Agent-Venus-35BA3B Q4_K_M, llama.cpp (MI50)", "claude"),
+    "custom-cascade3-mi50-claude": ("Cascade 3 30B-A3B Q4_K_M, llama.cpp (MI50)", "claude"),
 }
 CRITICS = {"S-sol": "Sol · Codex", "S-opus": "Opus · Claude Code", "S-fable": "Fable · Claude Code",
            "S-glm": "GLM-5.3 · Claude Code", "S-glm-pi": "GLM-5.3 · Pi", "S-qwen-pi": "Qwen 3.7+ · Pi"}

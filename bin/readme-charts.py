@@ -25,11 +25,13 @@ CLOUD = [("ant-opus-claude", "Opus · Claude Code"), ("zai-glm53-claude", "GLM-5
          ("oai-luna-codex-m", "Luna medium · Codex"), ("oai-luna-codex-h", "Luna high · Codex"),
          ("ali-qwen37-pi", "Qwen 3.7 Plus · Pi"), ("ali-glm5-pi", "GLM-5 · Pi"),
          ("ali-kimi25-pi", "Kimi K2.5 · Pi"), ("ali-minimax25-pi", "MiniMax M2.5 · Pi")]
-LOCAL = [("custom-qwen38fn-claude", "Qwen3.8-Flash-Next, 96 GB GPU"), ("custom-swift15-i7-claude", "Swift 1.5"),
-         ("custom-qwen4-i7-claude", "Qwen4-35B-A3B"), ("custom-swift-qwen4-i7-claude", "Swift-Qwen4-35B-A3B"),
-         ("custom-qwen38fn-k192pimp16-i7-claude", "Qwen3.8-FN cut, K192p-implant16"),
-         ("custom-qwen38fn-k224-i7-claude", "Qwen3.8-FN cut, DSLab K224"),
-         ("custom-glimmer15-i7-claude", "Muse Glimmer 1.5 30B"), ("custom-m5nano-strata-claude", "Mistral 5 Nano Compact")]
+LOCAL = [("custom-qwen38fn-claude", "Qwen3.8-Flash-Next · vLLM, 96 GB"), ("custom-swift15-i7-claude", "Swift 1.5 · Strata"),
+         ("custom-qwen4-i7-claude", "Qwen4-35B-A3B · Strata"), ("custom-swift-qwen4-i7-claude", "Swift-Qwen4-35B-A3B · Strata"),
+         ("custom-qwen38fn-k192pimp16-i7-claude", "Qwen3.8-FN K192p-implant16 · llama.cpp"),
+         ("custom-qwen38fn-k224-i7-claude", "Qwen3.8-FN DSLab K224 · llama.cpp"),
+         ("custom-glimmer15-i7-claude", "Muse Glimmer 1.5 30B · llama.cpp"), ("custom-m5nano-strata-claude", "Mistral 5 Nano Compact · Strata"),
+         ("custom-cascade3-mi50-claude", "Cascade 3 30B-A3B · llama.cpp, MI50"),
+         ("custom-venus35-mi50-claude", "Agent-Venus-35BA3B · llama.cpp, MI50")]
 
 
 def rows(name):
@@ -98,7 +100,7 @@ def solved_matrix(c, runs):
     groups = [("Cloud models", CLOUD), ("Local models, run at home", LOCAL)]
     s = Svg(c, 150 + 27 * (len(CLOUD) + len(LOCAL)) + 2 * 32, "Which tasks each agent solved",
             "; ".join(f"{n}: {sum(kind(runs.get((e, t))) == 'good' for t in TASKS)} solved" for _, g in groups for e, n in g))
-    s.head("Which tasks each agent solved", ["Six real pull requests, easiest on the left. One run per cell, so one task of difference can be luck."])
+    s.head("Which tasks each agent solved", ["Six real pull requests, easiest on the left. One run per cell, so one task of difference can be luck. Local rows name the engine."])
     x0, step = 330, 72
     s.mark(41, 82, "good"); s.text(70, 86, "solved", 12, "dim")
     s.mark(151, 82, "bad"); s.text(180, 86, "failed", 12, "dim")
@@ -123,26 +125,26 @@ def solved_matrix(c, runs):
     return s
 
 
-def hbars(c, title, sub, data, fmt, legend=None, ticks=None, tickfmt=str, x0=290):
-    """data: (label, value, color key)"""
+def hbars(c, title, sub, data, fmt, legend=None, ticks=None, tickfmt=str, x0=290, room=110):
+    """data: (label, value, color key[, text after the value])"""
     top = 54 + 18 * len(sub) + (24 if legend else 4)
-    s = Svg(c, top + 30 * len(data) + 40, title, "; ".join(f"{n}: {fmt(v)}" for n, v, _ in data))
+    s = Svg(c, top + 30 * len(data) + 40, title, "; ".join(f"{d[0]}: {fmt(d[1])}{d[3] if len(d) > 3 else ''}" for d in data))
     s.head(title, sub)
     if legend:
         x = 20
         for col, lab in legend:
             s.swatch(x, top - 12, col, lab); x += 40 + 7 * len(lab)
-    span = W - x0 - 110
-    mx = max(max(v for _, v, _ in data), ticks[-1] if ticks else 0)
+    span = W - x0 - room
+    mx = max(max(d[1] for d in data), ticks[-1] if ticks else 0)
     bottom = top + 30 * len(data)
     for t in ticks or []:
         x = x0 + span * t / mx
         s.line(x, top, x, bottom); s.text(x, bottom + 18, tickfmt(t), 12, "dim", "middle")
-    for i, (n, v, col) in enumerate(data):
+    for i, (n, v, col, *more) in enumerate(data):
         y = top + 30 * i + 6
         s.text(x0 - 12, y + 14, n, 13, "ink", "end")
         s.bar(x0, y, max(span * v / mx, 3), 18, col)
-        s.text(x0 + span * v / mx + 8, y + 14, fmt(v), 13, "ink", weight=600)
+        s.text(x0 + span * v / mx + 8, y + 14, fmt(v) + "".join(more), 13, "ink", weight=600)
     return s
 
 
@@ -170,12 +172,13 @@ def cost_chart(c):
 def smoke_chart(c):
     t = {}
     for r in rows("smoke4-local.csv"):
-        t.setdefault((r["model"], r["gpu"]), []).append(r)
+        t.setdefault((r["model"], r["engine"], r["gpu"]), []).append(r)
     two = "2x RTX 4060 Ti 16 GB"
-    data = sorted(((m if g == two else m + " · MI50", sum(int(r["duration_s"]) for r in rs), "a" if g == two else "b")
-                   for (m, g), rs in t.items() if all(r["status"] == "RESOLVED" for r in rs)), key=lambda d: d[1])
-    return hbars(c, "Four small ABAP tasks (SMOKE-4) on home GPUs", ["Total time. Every model shown solved all four. Shorter is better."],
-                 data, hm, [("a", "two RTX 4060 Ti 16 GB"), ("b", "one AMD MI50 32 GB")], [0, 1800, 3600, 5400], lambda t: f"{t // 60} min")
+    data = sorted(((f"{m} · {e}" + ("" if g == two else ", MI50"), sum(int(r["duration_s"]) for r in rs), "a" if g == two else "b",
+                    f" · {sum(r['status'] == 'RESOLVED' for r in rs)} of 4") for (m, e, g), rs in t.items()), key=lambda d: d[1])
+    return hbars(c, "Four small ABAP tasks (SMOKE-4) on home GPUs", ["Total time and tasks solved. Shorter is better, but only at the same number of solved tasks.",
+                 "Cascade 3 was stopped at a 75-minute limit on three of the four tasks."],
+                 data, hm, [("a", "two RTX 4060 Ti 16 GB"), ("b", "one AMD MI50 32 GB")], [0, 3600, 7200, 10800, 14400], lambda t: f"{t // 3600} h", x0=375, room=170)
 
 
 def speed_chart(c):
@@ -187,7 +190,7 @@ def speed_chart(c):
             "; ".join(f"{r['model']}: " + ", ".join(f"{p[0]} {p[3](float(r[p[2]]))}" for p in panels) for r in rs))
     s.head("Fast typing is not fast solving", ["Same PC, same agent settings. Text and time cover the eight tasks that all four models solved.",
                                               "Qwen4 types twice as fast as Glimmer but writes five times as much."])
-    x0, pw = 150, 232
+    x0, pw = 228, 207
     for j, (name, unit, key, fmt) in enumerate(panels):
         x = x0 + j * pw
         s.text(x, 104, name, 13, "ink", weight=600); s.text(x, 121, unit, 12, "dim")
@@ -195,7 +198,7 @@ def speed_chart(c):
         for i, r in enumerate(rs):
             y, v = 134 + 30 * i, float(r[key])
             if j == 0:
-                s.text(x0 - 12, y + 14, r["model"], 13, "ink", "end")
+                s.text(x0 - 12, y + 14, f"{r['model']} · {r['engine']}", 13, "ink", "end")
             w = (pw - 80) * v / mx
             s.bar(x, y, w, 18, "a"); s.text(x + w + 8, y + 14, fmt(v), 13, "ink", weight=600)
     return s

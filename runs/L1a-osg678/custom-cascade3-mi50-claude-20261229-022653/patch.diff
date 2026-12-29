@@ -1,0 +1,92 @@
+diff --git a/test/write-boundary.mjs b/test/write-boundary.mjs
+index 11d559b..87e8d23 100644
+--- a/test/write-boundary.mjs
++++ b/test/write-boundary.mjs
+@@ -98,4 +98,19 @@ describe("the write boundary: a padded CHAR stores the same on every engine", fu
+     const {trimLiterals} = await import("../tools/sql-literals.mjs");
+     expect(trimLiterals('SELECT "a b " FROM t WHERE k = 1')).to.equal('SELECT "a b " FROM t WHERE k = 1');
+   });
++
++  it("trims a multi-megabyte literal without running out of stack", async () => {
++    const {trimLiterals} = await import("../tools/sql-literals.mjs");
++    const inner = "x".repeat(15000000) + "  ";
++    const sql = "INSERT INTO t VALUES ('" + inner + "')";
++    const answer = trimLiterals(sql);
++    expect(answer).to.equal("INSERT INTO t VALUES ('" + "x".repeat(15000000) + "')");
++    expect(answer.length).to.equal(sql.length - 2);
++  });
++
++  it("trims trailing spaces before every literal of one statement", async () => {
++    const {trimLiterals} = await import("../tools/sql-literals.mjs");
++    expect(trimLiterals("VALUES ('a  ', 'b\t', '  c  ', '')"))
++      .to.equal("VALUES ('a', 'b\t', '  c', '')");
++  });
+ });
+diff --git a/tools/sql-literals.mjs b/tools/sql-literals.mjs
+index 70787f8..d29136e 100644
+--- a/tools/sql-literals.mjs
++++ b/tools/sql-literals.mjs
+@@ -24,9 +24,61 @@
+  *
+  *  An escaped quote (`''`) is left alone, and nothing outside a literal is
+  *  touched: a column name, a keyword and the spacing of the statement mean
+- *  what they meant. */
++ *  what they meant.
++ *
++ *  The walk is by hand rather than one `replace` with a quote-pairing
++ *  pattern, because that pattern recurses in the engine once a literal
++ *  gets long enough to hit the backtracking limit -- a multi-megabyte
++ *  literal came in as a RangeError. Scanning front to back, one literal
++ *  at a time, is linear and keeps the same spans: an escaped quote is
++ *  content, a quote that is not part of one closes the literal, and
++ *  everything between literals (and the doubled quotes inside them) is
++ *  copied verbatim. When the statement runs on past its quotes, the
++ *  original pattern closes the literal at the first quote of a `''` pair
++ *  rather than leaving it alone, and that detail is reproduced here. */
+ export function trimLiterals(sql) {
+-  return sql.replace(/'((?:[^']|'')*)'/g, (m, inner) => "'" + inner.replace(/ +$/, "") + "'");
++  let out = "";
++  let i = 0;
++  const len = sql.length;
++  while (i < len) {
++    const quote = sql.indexOf("'", i);
++    if (quote === -1) {
++      out += sql.slice(i);
++      break;
++    }
++    out += sql.slice(i, quote);
++    // where the literal opened at `quote` closes: first unescaped quote,
++    // or -- when the statement runs on -- the first quote of the last
++    // escaped pair the run consumed
++    let j = quote + 1;
++    let close = -1;
++    let lastPair = -1;
++    while (j < len) {
++      if (sql[j] === "'") {
++        if (j + 1 < len && sql[j + 1] === "'") {
++          lastPair = j;
++          j += 2;
++        } else {
++          close = j;
++          break;
++        }
++      } else {
++        j += 1;
++      }
++    }
++    if (close === -1) close = lastPair;
++    if (close === -1) {
++      // no close from here; the statement keeps its quote where it is
++      out += "'";
++      i = quote + 1;
++      continue;
++    }
++    let end = close;
++    while (end > quote + 1 && sql[end - 1] === " ") end--;
++    out += "'" + sql.slice(quote + 1, end) + "'";
++    i = close + 1;
++  }
++  return out;
+ }
+ 
+ /**

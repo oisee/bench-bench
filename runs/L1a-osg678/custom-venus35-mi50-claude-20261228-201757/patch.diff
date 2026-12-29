@@ -1,0 +1,79 @@
+diff --git a/test/write-boundary.mjs b/test/write-boundary.mjs
+index 11d559b..ff53961 100644
+--- a/test/write-boundary.mjs
++++ b/test/write-boundary.mjs
+@@ -89,6 +89,22 @@ describe("the write boundary: a padded CHAR stores the same on every engine", fu
+     expect(trimLiterals("INSERT INTO t VALUES ('it''s  ')")).to.equal("INSERT INTO t VALUES ('it''s')");
+   });
+ 
++  it("trims several literals, including empty ones, without changing their contents", async () => {
++    const {trimLiterals} = await import("../tools/sql-literals.mjs");
++    expect(trimLiterals("VALUES ('', '   ', 'a\t\nb', 'it''s  ')")).to.equal("VALUES ('', '', 'a\t\nb', 'it''s')");
++  });
++
++  it("recognizes single-quote pairs independently of double quotes", async () => {
++    const {trimLiterals} = await import("../tools/sql-literals.mjs");
++    expect(trimLiterals('SELECT "a b " FROM t WHERE k = 1 AND x = \'a  \'')).to.equal("SELECT \"a b \" FROM t WHERE k = 1 AND x = 'a'");
++  });
++
++  it("handles a fifteen-million-character literal without exhausting the stack", async () => {
++    const {trimLiterals} = await import("../tools/sql-literals.mjs");
++    const value = "a".repeat(15_000_000);
++    expect(trimLiterals(`INSERT INTO t VALUES ('${value}  ')`)).to.equal(`INSERT INTO t VALUES ('${value}')`);
++  });
++
+   it("blanks that are not trailing are data and stay", async () => {
+     const {trimLiterals} = await import("../tools/sql-literals.mjs");
+     expect(trimLiterals("VALUES ('  a b  ')")).to.equal("VALUES ('  a b')");
+diff --git a/tools/sql-literals.mjs b/tools/sql-literals.mjs
+index 70787f8..c034aa3 100644
+--- a/tools/sql-literals.mjs
++++ b/tools/sql-literals.mjs
+@@ -26,7 +26,46 @@
+  *  touched: a column name, a keyword and the spacing of the statement mean
+  *  what they meant. */
+ export function trimLiterals(sql) {
+-  return sql.replace(/'((?:[^']|'')*)'/g, (m, inner) => "'" + inner.replace(/ +$/, "") + "'");
++  // Scan the quote pairs instead of backing a regular expression through a
++  // potentially huge literal: the alternation between quotes and other
++  // characters can exhaust the JavaScript call stack.
++  let result = "";
++  let position = 0;
++
++  while (position < sql.length) {
++    const start = sql.indexOf("'", position);
++    if (start === -1) {
++      result += sql.slice(position);
++      break;
++    }
++
++    let end = start + 1;
++    while (end < sql.length) {
++      if (sql[end] === "'") {
++        if (sql[end + 1] === "'") {
++          end += 2;
++          continue;
++        }
++        break;
++      }
++      end += 1;
++    }
++
++    if (end === sql.length) {
++      result += sql.slice(start);
++      break;
++    }
++
++    let contentEnd = end;
++    while (contentEnd > start + 1 && sql[contentEnd - 1] === " ") contentEnd -= 1;
++
++    result += sql.slice(position, start + 1);
++    result += sql.slice(start + 1, contentEnd);
++    result += "'";
++    position = end + 1;
++  }
++
++  return result;
+ }
+ 
+ /**

@@ -26,7 +26,8 @@ brief, works alone in a sandbox under a time limit, and is graded by the PR's ow
   <img alt="Grid: which of the six tasks each cloud and local agent solved" src="docs/img/solved-light.svg" width="860">
 </picture>
 
-The grid has the agents of the [full table](#results-baseline-round-1-plus-local-models-from-round-4) that tried at least four tasks.
+The grid has the agents of the [full table](#results-baseline-round-1-plus-local-models-from-round-4) that tried at least four tasks,
+plus the two newest local models, which have three tasks so far. *Strata*, *llama.cpp* and *vLLM* are the programs that ran the model.
 A stopped run is not counted as solved or failed. DSLab K224 also started L3b; that run was stopped and has no graded result, so it shows as not run.
 
 ### How long it took
@@ -55,7 +56,7 @@ Real clock time. Cloud runs and the 96 GB GPU runs had limits of 30 to 60 minute
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/smoke4-dark.svg">
-  <img alt="Bars: total time on the four SMOKE-4 ABAP tasks for local models on two kinds of home GPU" src="docs/img/smoke4-light.svg" width="860">
+  <img alt="Bars: total time on the four SMOKE-4 ABAP tasks for local models on two kinds of home GPU, with engine and tasks solved" src="docs/img/smoke4-light.svg" width="860">
 </picture>
 
 A *drafter* is a small helper model that guesses the next few tokens; the number is how many it guesses at once.
@@ -65,6 +66,11 @@ The charts are drawn from [data/](data/README.md) by `bin/readme-charts.py`. Mor
 
 ## News
 
+- **2026-12-29: two new models, neither better than what we had.** On one AMD MI50 32 GB with llama.cpp,
+  [Agent-Venus-35BA3B](https://huggingface.co/inclusionAI/Agent-Venus-35BA3B) and
+  [Nemotron-Labs-Cascade-3-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B) each solved 5 of 7 tasks
+  (SMOKE-4 plus L1a, L1b and L2a), one run per task. Details: [December: Agent-Venus and Cascade 3](#december-agent-venus-and-cascade-3-on-the-mi50).
+- **2026-12-29: the results table and the charts now name the engine** of every local model.
 - **2026-12-24: three more local models solve 5 of 6 PR tasks** on the home PC (i7, 2× 16 GB GPUs, limits ×5, Claude Code 2.1.288 at
   effort high, 262K context, subagents off, one run per task). [Swift 1.5](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF),
   [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and [Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF)
@@ -201,10 +207,10 @@ ChatGPT logins still enter it. See [API keys and network isolation](#api-keys-an
 | Kimi K2.5 | Pi | 1/4 | 0 | **L1a** ~~L1b~~ ~~L2a~~ ~~L2b~~ | 116 min | 9.6M | 74k | $1.47 |
 | MiniMax M2.5 | Pi | 0/4 | 0 | ~~L1a~~ ~~L1b~~ ~~L2a~~ ~~L2b~~ | 118 min | 13.1M | 79k | $0.74 |
 | *Local, round 4:* | | | | | | | | |
-| Qwen3.8-Flash-Next NVFP4, one 96 GB GPU | Claude Code | 5/6 | 1 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 153 min | 68.3M | 540k | $0 local (hosted ≈ $11.19) |
-| Qwen3.8-Flash-Next DSLab K224 (pruned to 224/512 experts), i7 + 2× 16 GB GPUs, limits ×5 | Claude Code | 4/4 | 0 | **L1a** **L1b** **L2a** **L2b** (L3b stopped at 94 min) | 233 min | 33.8M | 268k | $0 local (hosted ≈ $5.53) |
-| Qwen3.8-Flash-Next IQ4_XS, i7 + 2× 16 GB GPUs, limits ×10 | Claude Code | 1/1 | 0 | **L1a** (L1b stopped, on track) | 26 min | 0.7M | 17k | $0 local (hosted ≈ $0.11) |
-| *Local, October 24–25, home PC (i7, 2× 16 GB GPUs), limits ×5:* | | | | | | | | |
+| Qwen3.8-Flash-Next NVFP4, vLLM, one 96 GB GPU | Claude Code | 5/6 | 1 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 153 min | 68.3M | 540k | $0 local (hosted ≈ $11.19) |
+| Qwen3.8-Flash-Next DSLab K224 (pruned to 224/512 experts), llama.cpp, i7 + 2× 16 GB GPUs, limits ×5 | Claude Code | 4/4 | 0 | **L1a** **L1b** **L2a** **L2b** (L3b stopped at 94 min) | 233 min | 33.8M | 268k | $0 local (hosted ≈ $5.53) |
+| Qwen3.8-Flash-Next IQ4_XS, llama.cpp, i7 + 2× 16 GB GPUs, limits ×10 | Claude Code | 1/1 | 0 | **L1a** (L1b stopped, on track) | 26 min | 0.7M | 17k | $0 local (hosted ≈ $0.11) |
+| *Local, October 24–25, home PC (i7, 2× 16 GB GPUs), all on llama.cpp, limits ×5:* | | | | | | | | |
 | Qwen3.8-Flash-Next K192p-implant16 | Claude Code | 4/4 | 0 | **L1a** **L1b**¹ **L2a** **L3b** (L2b stopped by the operator at 49.5 min; L1a and L2a solved twice) | 221 min | 42.8M | 339k | $0 local (hosted ≈ $7.01) |
 | Qwen3.8-27B (dense) Q4 + MTP | Claude Code | 3/3 | 0 | **L1a** **L2a** **L3a** | 226 min | 31.5M | 226k | $0 local |
 | Qwen3.8-Flash-Next K224-implant16 | Claude Code | 2/2 | 0 | **L1a** **L2a** | 31 min | 4.4M | 36k | $0 local (hosted ≈ $0.73) |
@@ -225,6 +231,9 @@ ChatGPT logins still enter it. See [API keys and network isolation](#api-keys-an
 | Swift 1.5 (Qwen3.8-Flash-Next fine-tune) IQ3_S, Strata, subagents off | Claude Code | 5/6 | 0 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 240 min | 74.6M | 497k | $0 local |
 | Qwen4-35B-A3B UD-Q4_K_XL, Strata, subagents off | Claude Code | 5/6 | 0 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 184 min | 92.6M | 637k | $0 local |
 | Swift-Qwen4-35B-A3B Q4_K_XL, Strata, subagents off | Claude Code | 5/6 | 0 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 201 min | 60.7M | 453k | $0 local |
+| *Local, December 28–29, second home PC (one AMD MI50 32 GB), limits ×5, effort high, 262K context, one run per task:* | | | | | | | | |
+| Nemotron-Labs-Cascade-3-30B-A3B Q4_K_M, llama.cpp, subagents off | Claude Code | 3/3 | 0 | **L1a** **L1b** **L2a** | 88 min | 53.7M | 279k | $0 local |
+| Agent-Venus-35BA3B (Qwen4 fine-tune) Q4_K_M, llama.cpp, subagents off | Claude Code | 2/3 | 0 | **L1a** ~~L1b~~ **L2a** | 53 min | 15.6M | 153k | $0 local |
 
 *Solved* means all hidden acceptance tests (fail→pass) and regression tests (pass→pass) pass. A run stopped at
 the time limit is graded on whatever its working tree held at that moment; *at limit* counts those.
@@ -237,8 +246,9 @@ NVFP4, IQ4_XS and DSLab K224 are different compressed builds of the same model (
 The October 24–25 rows are described in [Smaller builds and small models](#smaller-builds-and-small-models-on-the-home-pc).
 For a row with a repeated task, its first run counts. ¹ In-sample: K192p-implant16's experts were selected on an L1b
 session. ² Stopped by the operator at 105 min after the agent had finished; graded on the tree at that moment.
-The December rows are described in [December: Mistral 5 Nano and Muse Glimmer 1.5](#december-mistral-5-nano-and-muse-glimmer-15-on-the-home-pc)
-and [December: Swift 1.5, Qwen4 and Swift-Qwen4](#december-swift-15-qwen4-and-swift-qwen4-on-the-home-pc).
+The December rows are described in [December: Mistral 5 Nano and Muse Glimmer 1.5](#december-mistral-5-nano-and-muse-glimmer-15-on-the-home-pc),
+[December: Swift 1.5, Qwen4 and Swift-Qwen4](#december-swift-15-qwen4-and-swift-qwen4-on-the-home-pc)
+and [December: Agent-Venus and Cascade 3](#december-agent-venus-and-cascade-3-on-the-mi50).
 ³ Stopped by the run driver's own time box, which was shorter than the bench limit (150 min for L2b and 180 min for L3a,
 against 225 and 300 min), and graded on the tree at that moment: both failed the hidden test. Like other operator stops
 they are shown, not counted in *Solved*, but their time and tokens are in the totals; `stop = OPERATOR` in
@@ -434,7 +444,7 @@ repeats, so over both series Qwen4 solved L2b in 2 of 4 runs. Swift 1.5 solved t
 
 PR-6, minutes per task (~~failed~~):
 
-| Task | Muse Glimmer 1.5 | Swift 1.5 | Qwen4 | Swift-Qwen4 |
+| Task | Muse Glimmer 1.5, llama.cpp | Swift 1.5, Strata | Qwen4, Strata | Swift-Qwen4, Strata |
 |---|---|---|---|---|
 | L1a | 4.5 | 5.0 | 3.6 | 2.2 |
 | L1b | 12 | 29 | 23 | 13 |
@@ -445,7 +455,7 @@ PR-6, minutes per task (~~failed~~):
 
 Eight tasks that all four solved (SMOKE-4 plus L1a, L1b, L2a and L3a):
 
-| | Muse Glimmer 1.5 | Swift 1.5 | Qwen4 | Swift-Qwen4 |
+| | Muse Glimmer 1.5, llama.cpp | Swift 1.5, Strata | Qwen4, Strata | Swift-Qwen4, Strata |
 |---|---|---|---|---|
 | Clock time | 81 min | 150 min | 176 min | 192 min |
 | Time the model worked, without the agent's own commands | 61 min | 123 min | 135 min | 84 min |
@@ -463,6 +473,35 @@ Eight tasks that all four solved (SMOKE-4 plus L1a, L1b, L2a and L3a):
   Mistral 5 Nano Compact on i7 (3 of 4) is not in that file or the chart.
 - **Qwen4's L1b patch has 74,282 lines.** All but about 480 are one generated file of test data.
 
+### December: Agent-Venus and Cascade 3 on the MI50
+
+December 28–29, on a second home PC with one AMD Instinct MI50 32 GB. Both models ran on llama.cpp (9b63a3c5, HIP) as
+[bartowski's](https://huggingface.co/bartowski) Q4_K_M files, with the agent settings of the other late December runs: Claude Code
+2.1.288 at effort high, 262,144-token context, limits ×5, subagents off, one slot, one run per task.
+Agent-Venus used its MTP draft head (2 tokens at a time). Cascade 3 ran without a drafter, because its DFlash-2 drafter made it slower.
+
+| Task | Agent-Venus-35BA3B, llama.cpp | Cascade 3 30B-A3B, llama.cpp |
+|---|---|---|
+| SMOKE-4: apc-l1-method-002 | solved, 14 min | solved, 86 min |
+| SMOKE-4: abapgit-l0-line-018 | failed, 13 min | failed, stopped at 75 min |
+| SMOKE-4: core-l0-body-018 | solved, 5 min | solved, stopped at 75 min⁵ |
+| SMOKE-4: abapgit-l0-block-015 | solved, 8 min | failed, stopped at 75 min |
+| L1a | solved, 6 min | solved, 13 min |
+| L1b | failed, 24 min | solved, 38 min |
+| L2a | solved, 23 min | solved, 37 min |
+
+⁵ The agent was still working at the limit, but its code already passed the tests.
+
+- **Cascade 3 writes a lot.** It wrote 1.1 million tokens on SMOKE-4. Muse Glimmer 1.5 wrote 48 thousand on the same card and solved all four.
+  A longer limit might change block-015, where the file still had a syntax error when the time ran out.
+- **Agent-Venus is fast but was wrong twice.** It ended both failed tasks by itself with incorrect code. In three SMOKE-4 tasks it also tried
+  to download the original source from the web; the sandbox refused.
+- **Compared with Qwen4-35B-A3B,** which Agent-Venus is tuned from: Qwen4 solved all seven of these tasks, but on another PC and another engine
+  (Strata). With one run per task, a gap of two tasks can be luck.
+- **Caches.** These runs used a patched sandbox, unlike this repository's `bin/sandbox.sh` (see below). In SMOKE-4 both Go caches were
+  hidden. In L1a, L1b and L2a the agent got a private build cache made from the task's starting code, and the abapGit archives in the
+  module cache were replaced with empty files.
+
 ### Leaks through the Go caches
 
 The sandbox shows the agent the host's Go module cache and Go build cache. We found on December 24 that both can hold answers.
@@ -471,11 +510,11 @@ The sandbox shows the agent the host's Go module cache and Go build cache. We fo
   unrelated Go package and took the missing line from it. The grader's leak flags did not notice. The run is not counted. With both
   caches hidden, Qwen4 solved the task again with a different fix, and that run is the one shown.
 - **Build cache, PR-6: no read found in the runs we checked.** It holds compiled code and a few test logs from earlier runs and grading, some of it related to the
-  hidden tests. We checked the recorded traffic of 50 local PR-6 runs from November 13 on, including every December run in the table, and found no read of it.
+  hidden tests. We checked the recorded traffic of 50 local PR-6 runs from November 13 on, including every run in the table from December 22–24, and found no read of it.
   The check sees commands and their output, not what a script reads silently. The October local runs and the cloud runs were not checked.
 - **Not checked: the October native ABAP runs** (SMOKE, MEDIUM). They used a sandbox with the same caches.
 - **Not fixed in this repository yet.** `bin/sandbox.sh` here still shows both caches. Swift-Qwen4's SMOKE-4, Glimmer's
-  drafter-7 run on the MI50 and Qwen4's rerun used a patched local copy. The other December SMOKE-4 runs in the chart did not.
+  drafter-7 run on the MI50, Qwen4's rerun and all Agent-Venus and Cascade 3 runs used patched local copies. The other December SMOKE-4 runs in the chart did not.
   Three of them searched or read files in the module cache, but none opened the archive.
 
 ## The tasks

@@ -1,0 +1,26 @@
+{
+  "status": "RESOLVED",
+  "f2p": [
+    {
+      "cmd": "npx mocha test/write-boundary.mjs",
+      "rc": 0
+    }
+  ],
+  "p2p": [],
+  "patch_lines": 79,
+  "task": "L1a-osg678",
+  "level": "L1",
+  "executor": "custom-venus35-mi50-claude",
+  "harness": "claude",
+  "provider": "custom",
+  "model": "agent-venus-35ba3b-q4_k_m",
+  "effort": "high",
+  "agent_exit": 0,
+  "duration_s": 358,
+  "stop": "DONE",
+  "leak_suspect": false,
+  "harness_version": "2.1.288 (Claude Code)",
+  "net_policy": "open",
+  "protocol": "time-scaled-v1",
+  "internal_review_rounds": 0
+}

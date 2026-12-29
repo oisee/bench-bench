@@ -1,0 +1,291 @@
+diff --git a/tools/gogen/README.md b/tools/gogen/README.md
+index 2b60849..9ab2e6f 100644
+--- a/tools/gogen/README.md
++++ b/tools/gogen/README.md
+@@ -910,6 +910,7 @@ holds the same text (BigInt inside each operation).
+ | DIV MOD | as for i: the remainder is never negative (-7.5 DIV 2 is -4, MOD 0.5) |
+ | into a field | rounded half away from zero (1.5625 -> 1.56, -2.5 -> -3); too many digits: CX_SY_ARITHMETIC_OVERFLOW after arithmetic, CX_SY_CONVERSION_OVERFLOW after a move |
+ | c / string -> p | blanks around; a sign in front, behind (`12.5-`) or `- 1`; `.5`, `5.`; blanks only 0; exponent, comma, inner blank CX_SY_CONVERSION_NO_NUMBER |
++| c / string -> i, int8 | blanks around; one sign -- a leading + or -, or a trailing - with a blank allowed between (`- 12`, `12 -` are -12); `.5`, `5.`; no exponent, nothing after a blank; the fraction rounds half away from zero; past the range is CX_SY_CONVERSION_OVERFLOW, anything else CX_SY_CONVERSION_NO_NUMBER; blanks are 0 |
+ | f -> p | its seventeen significant digits, then rounded (2.345 -> 2.35, 2.675 -> 2.67) |
+ | p -> i, int8 | rounded half away from zero |
+ | p -> c | right aligned with a sign place (`   1.50-`); without the sign place when only that fits; `*` and the last digits when short (`*67`, `*50-`) |
+diff --git a/tools/gogen/conv.test.mjs b/tools/gogen/conv.test.mjs
+new file mode 100644
+index 0000000..d5beeaa
+--- /dev/null
++++ b/tools/gogen/conv.test.mjs
+@@ -0,0 +1,64 @@
++import {test} from "node:test";
++import assert from "node:assert/strict";
++import {mkdtempSync, writeFileSync, rmSync} from "node:fs";
++import {join} from "node:path";
++import {tmpdir} from "node:os";
++import {compileProgram} from "./frontend.mjs";
++import {emitGo} from "./emit-go.mjs";
++import {emitJs} from "./emit-js.mjs";
++import {AbapError, ParseI8} from "./js/abap.mjs";
++
++test("ParseI8, the string->int8 conversion of A4H (parity-wave2)", () => {
++  const cases = [
++    ["", 0n], ["   ", 0n], ["12", 12n], [" 12 ", 12n], ["+12", 12n], ["-12", -12n], ["12-", -12n],
++    ["- 12", -12n], ["12 -", -12n], ["+ 12", 12n], ["-0", 0n], ["0", 0n], ["0012", 12n],
++    ["2.5", 3n], ["1.5", 2n], ["-2.5", -3n], ["-1.5", -2n], ["-2.4", -2n], ["-2.6", -3n],
++    [".5", 1n], ["-.5", -1n], ["5.", 5n],
++    ["9223372036854775807", 9223372036854775807n],
++    ["-9223372036854775808", -9223372036854775808n],
++    ["9223372036854775806.6", 9223372036854775807n],
++    ["9223372036854775806.99", 9223372036854775807n],
++    ["-9223372036854775807.6", -9223372036854775808n],
++    ["-9223372036854775807.5", -9223372036854775808n],
++    ["9223372036854775807.4", 9223372036854775807n],
++    ["-9223372036854775807.4", -9223372036854775807n],
++    ["9223372036854775806.99", 9223372036854775807n],
++    ["9223372036854775806.5", 9223372036854775807n],
++  ];
++  for (const [v, want] of cases) assert.equal(ParseI8(v), want, `ParseI8(${JSON.stringify(v)})`);
++});
++
++test("ParseI8 raises the ABAP exception classes", () => {
++  const noNumber = ["abc", "-", "+", ".", "1e3", "12 3", "+-1", "--1", "-1-", "1.2.3", "12a", "nan"];
++  for (const v of noNumber) {
++    assert.throws(() => ParseI8(v), (e) => e instanceof AbapError && e.cls === "CX_SY_CONVERSION_NO_NUMBER", `ParseI8(${JSON.stringify(v)})`);
++  }
++  const overflow = ["9223372036854775807.5", "-9223372036854775808.5", "9223372036854775808", "-9223372036854775809", "99999999999999999999999", "9223372036854775807.99"];
++  for (const v of overflow) {
++    assert.throws(() => ParseI8(v), (e) => e instanceof AbapError && e.cls === "CX_SY_CONVERSION_OVERFLOW", `ParseI8(${JSON.stringify(v)})`);
++  }
++});
++
++test("generated programs emit abap.ParseI8 for a string moved into int8", () => {
++  const sourceDir = mkdtempSync(join(tmpdir(), "gogen-parsei8-"));
++  try {
++    writeFileSync(join(sourceDir, "zcl_parsei8.clas.abap"), `
++CLASS zcl_parsei8 DEFINITION PUBLIC FINAL CREATE PUBLIC.
++  PUBLIC SECTION.
++    CLASS-METHODS run IMPORTING iv_text TYPE string RETURNING VALUE(rv) TYPE int8.
++ENDCLASS.
++CLASS zcl_parsei8 IMPLEMENTATION.
++  METHOD run.
++    DATA lv_int8 TYPE int8.
++    lv_int8 = iv_text.
++    rv = lv_int8.
++  ENDMETHOD.
++ENDCLASS.
++`);
++    const program = compileProgram({folders: [sourceDir], objects: ["ZCL_PARSEI8"]});
++    const go = emitGo(program);
++    assert.match(go, /abap\.ParseI8\(iv_text\)/);
++    const js = emitJs(program);
++    assert.match(js, /abap\.ParseI8\(iv_text\)/);
++  } finally { rmSync(sourceDir, {recursive: true, force: true}); }
++});
+diff --git a/tools/gogen/emit-go.mjs b/tools/gogen/emit-go.mjs
+index 165c026..69627bd 100644
+--- a/tools/gogen/emit-go.mjs
++++ b/tools/gogen/emit-go.mjs
+@@ -2320,6 +2320,7 @@ function conv(e, ctx) {
+     case "c2n":
+       if (to === "f") return `abap.ParseF(${x})`;
+       if (to === "i") return `abap.ParseI(${x})`;
++      if (to === "int8") return `abap.ParseI8(${x})`;
+       break;
+     default: break;
+   }
+diff --git a/tools/gogen/emit-js.mjs b/tools/gogen/emit-js.mjs
+index 67206f9..2b9e452 100644
+--- a/tools/gogen/emit-js.mjs
++++ b/tools/gogen/emit-js.mjs
+@@ -1148,6 +1148,7 @@ function conv(e, ctx) {
+     case "c2n":
+       if (to === "f") return `abap.ParseF(${x})`;
+       if (to === "i") return `abap.ParseI(${x})`;
++      if (to === "int8") return `abap.ParseI8(${x})`;
+       break;
+     default: break;
+   }
+diff --git a/tools/gogen/go/abap/conv.go b/tools/gogen/go/abap/conv.go
+index 17c7e05..cf0f08b 100644
+--- a/tools/gogen/go/abap/conv.go
++++ b/tools/gogen/go/abap/conv.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/hex"
+ 	"errors"
+ 	"math"
++	"math/big"
+ 	"net/url"
+ 	"osg/gogen/abaperr"
+ 	"osg/gogen/intarith"
+@@ -195,6 +196,43 @@ func ParseI(v string) int32 {
+ 	return int32(n)
+ }
+ 
++// ParseI8 converts a character value to int8, as A4H does: the int8 form
++// of ParseI. Blanks around it, one sign -- a leading + or -, or a trailing
++// -, a blank between it and the digits allowed ('- 12' and '12 -' are -12)
++// -- and digits with at most one point; no exponent, nothing after a blank.
++// The fraction rounds half away from zero; past int8's range is
++// CX_SY_CONVERSION_OVERFLOW (the value including the rounded one), anything
++// else CX_SY_CONVERSION_NO_NUMBER. Blanks are 0.
++func ParseI8(v string) int64 {
++	t := strings.Trim(v, " ")
++	if t == "" {
++		return 0
++	}
++	neg, body, ok := numSign(t)
++	body = strings.Trim(body, " ")
++	if !ok || !decimalDigits(body) {
++		panic(ArithmeticError{Class: "CX_SY_CONVERSION_NO_NUMBER", Op: "c->int8"})
++	}
++	whole, frac := body, ""
++	if i := strings.IndexByte(body, '.'); i >= 0 {
++		whole, frac = body[:i], body[i+1:]
++	}
++	w := new(big.Int)
++	if whole != "" {
++		w.SetString(whole, 10)
++	}
++	if frac != "" && frac[0] >= '5' {
++		w.Add(w, big.NewInt(1))
++	}
++	if neg {
++		w.Neg(w)
++	}
++	if !w.IsInt64() {
++		panic(ArithmeticError{Class: "CX_SY_CONVERSION_OVERFLOW", Op: "c->int8"})
++	}
++	return w.Int64()
++}
++
+ // I8ToI and F2I8: int8 into i with an overflow check, f into int8 rounded.
+ func I8ToI(v int64) int32 { return check(v, "int8->i") }
+ 
+diff --git a/tools/gogen/go/abap/conv_test.go b/tools/gogen/go/abap/conv_test.go
+new file mode 100644
+index 0000000..bbc39df
+--- /dev/null
++++ b/tools/gogen/go/abap/conv_test.go
+@@ -0,0 +1,88 @@
++package abap
++
++import (
++	"math"
++	"testing"
++)
++
++// ParseI8: the string->int8 conversion of A4H (parity-wave2,
++// ZCL_GOGEN_T_C2NUM), the int8 form of ParseI: blanks around it, one sign --
++// a leading + or -, or a trailing -, a blank between it and the digits
++// allowed ('- 12' and '12 -' are -12) -- and digits with at most one point;
++// no exponent, nothing after a blank. The fraction rounds half away from
++// zero; past int8's range is CX_SY_CONVERSION_OVERFLOW, anything else
++// CX_SY_CONVERSION_NO_NUMBER. Blanks are 0.
++func TestParseI8(t *testing.T) {
++	cases := []struct {
++		in   string
++		want int64
++	}{
++		{"", 0},
++		{"   ", 0},
++		{"12", 12},
++		{" 12 ", 12},
++		{"+12", 12},
++		{"-12", -12},
++		{"12-", -12},
++		{"- 12", -12},
++		{"12 -", -12},
++		{"+ 12", 12},
++		{"-0", 0},
++		{"0", 0},
++		{"0012", 12},
++		{"2.5", 3},
++		{"1.5", 2},
++		{"-2.5", -3},
++		{"-1.5", -2},
++		{"-2.4", -2},
++		{"-2.6", -3},
++		{".5", 1},
++		{"-.5", -1},
++		{"5.", 5},
++		{"9223372036854775807", math.MaxInt64},
++		{"-9223372036854775808", math.MinInt64},
++		{"9223372036854775806.6", math.MaxInt64},
++		{"9223372036854775807.4", math.MaxInt64},
++		{"-9223372036854775807.4", math.MinInt64 + 1},
++		{"-9223372036854775807.6", math.MinInt64},
++		{"-9223372036854775807.5", math.MinInt64},
++		{"9223372036854775806.99", math.MaxInt64},
++		{"9223372036854775806.5", math.MaxInt64},
++	}
++	for _, c := range cases {
++		if got := catch(func() string { return FmtI8(ParseI8(c.in)) }); got != FmtI8(c.want) {
++			t.Errorf("ParseI8(%q) = %s, want %s", c.in, got, FmtI8(c.want))
++		}
++	}
++	overflow := []string{
++		"9223372036854775808",
++		"-9223372036854775809",
++		"9223372036854775807.5",
++		"-9223372036854775808.5",
++		"99999999999999999999999",
++	}
++	for _, in := range overflow {
++		if got := catch(func() string { return FmtI8(ParseI8(in)) }); got != "CO" {
++			t.Errorf("ParseI8(%q) = %s, want an overflow (CO)", in, got)
++		}
++	}
++	noNumber := []string{
++		"abc",
++		"-",
++		"+",
++		".",
++		"..5",
++		"1e3",
++		"12 3",
++		"+-1",
++		"--1",
++		"-1-",
++		"1.2.3",
++		"12a",
++	}
++	for _, in := range noNumber {
++		if got := catch(func() string { return FmtI8(ParseI8(in)) }); got != "NN" {
++			t.Errorf("ParseI8(%q) = %s, want no number (NN)", in, got)
++		}
++	}
++}
+diff --git a/tools/gogen/js/abap.mjs b/tools/gogen/js/abap.mjs
+index d4b8241..d88b273 100644
+--- a/tools/gogen/js/abap.mjs
++++ b/tools/gogen/js/abap.mjs
+@@ -162,6 +162,30 @@ export function ParseI(v) {
+   if (n > 2147483647 || n < -2147483648) throw new AbapError("CX_SY_CONVERSION_OVERFLOW", "c->i");
+   return n;
+ }
++// character value to int8, the int8 form of ParseI (the rules are written
++// out at go/abap/conv.go ParseI8): blanks around it, one sign, digits with
++// at most one point; the fraction rounds half away from zero; past int8's
++// range is CX_SY_CONVERSION_OVERFLOW, anything else
++// CX_SY_CONVERSION_NO_NUMBER. Blanks are 0. A BigInt keeps every value in
++// the signed 64-bit range exact, both endpoints included.
++export function ParseI8(v) {
++  const t = v.replace(/^ +| +$/g, "");
++  if (t === "") return 0n;
++  const {neg, body: raw, ok} = numSign(t);
++  const body = raw.replace(/^ +| +$/g, "");
++  if (!ok || !decimalDigits(body)) throw new AbapError("CX_SY_CONVERSION_NO_NUMBER", "c->int8");
++  const dot = body.indexOf(".");
++  const whole = (dot < 0 ? body : body.slice(0, dot)).replace(/^0+/, "");
++  const frac = dot < 0 ? "" : body.slice(dot + 1);
++  let n = 0n;
++  if (whole !== "") n = BigInt(whole);
++  if (frac !== "" && frac[0] >= "5") n++;
++  if (neg) n = -n;
++  if (n > 9223372036854775807n || n < -9223372036854775808n) {
++    throw new AbapError("CX_SY_CONVERSION_OVERFLOW", "c->int8");
++  }
++  return n;
++}
+ export const ToUpper = (v) => v.toUpperCase();
+ export const ToLower = (v) => v.toLowerCase();
+ // A string without surrogates has one UTF-16 unit per character, so its

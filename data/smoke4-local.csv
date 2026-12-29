@@ -31,3 +31,11 @@ Mistral 5 Nano UD-IQ2_XXS,AMD MI50 32 GB,llama.cpp,on,open-abap-apc-l1-method-00
 Mistral 5 Nano UD-IQ2_XXS,AMD MI50 32 GB,llama.cpp,on,abapgit-l0-line-018,FAILED,3247,143,
 Mistral 5 Nano UD-IQ2_XXS,AMD MI50 32 GB,llama.cpp,on,open-abap-core-l0-body-018,RESOLVED,428,31,
 Mistral 5 Nano UD-IQ2_XXS,AMD MI50 32 GB,llama.cpp,on,abapgit-l0-block-015,RESOLVED,746,65,
+Agent-Venus-35BA3B Q4_K_M,AMD MI50 32 GB,llama.cpp,off,open-abap-apc-l1-method-002,RESOLVED,823,152,
+Agent-Venus-35BA3B Q4_K_M,AMD MI50 32 GB,llama.cpp,off,abapgit-l0-line-018,FAILED,784,66,
+Agent-Venus-35BA3B Q4_K_M,AMD MI50 32 GB,llama.cpp,off,open-abap-core-l0-body-018,RESOLVED,299,45,
+Agent-Venus-35BA3B Q4_K_M,AMD MI50 32 GB,llama.cpp,off,abapgit-l0-block-015,RESOLVED,467,41,
+Cascade 3 30B-A3B Q4_K_M,AMD MI50 32 GB,llama.cpp,off,open-abap-apc-l1-method-002,RESOLVED,5165,477,
+Cascade 3 30B-A3B Q4_K_M,AMD MI50 32 GB,llama.cpp,off,abapgit-l0-line-018,FAILED,4500,458,stopped at the 75-minute limit and graded as it stood
+Cascade 3 30B-A3B Q4_K_M,AMD MI50 32 GB,llama.cpp,off,open-abap-core-l0-body-018,RESOLVED,4500,296,stopped at the 75-minute limit and graded as it stood
+Cascade 3 30B-A3B Q4_K_M,AMD MI50 32 GB,llama.cpp,off,abapgit-l0-block-015,FAILED,4500,402,stopped at the 75-minute limit and graded as it stood
