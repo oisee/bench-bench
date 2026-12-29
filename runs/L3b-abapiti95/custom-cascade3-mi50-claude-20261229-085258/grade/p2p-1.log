@@ -1,0 +1,4 @@
+# github.com/oisee/abapiti/tsfront [github.com/oisee/abapiti/tsfront.test]
+tsfront/lower_types.go:6:2: "os" imported and not used
+FAIL	github.com/oisee/abapiti/tsfront [build failed]
+FAIL

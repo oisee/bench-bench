@@ -27,7 +27,7 @@ brief, works alone in a sandbox under a time limit, and is graded by the PR's ow
 </picture>
 
 The grid has the agents of the [full table](#results-baseline-round-1-plus-local-models-from-round-4) that tried at least four tasks,
-plus the two newest local models, which have three tasks so far. *Strata*, *llama.cpp* and *vLLM* are the programs that ran the model.
+plus the two newest local models, which have three or four tasks so far. *Strata*, *llama.cpp* and *vLLM* are the programs that ran the model.
 A stopped run is not counted as solved or failed. DSLab K224 also started L3b; that run was stopped and has no graded result, so it shows as not run.
 
 ### How long it took
@@ -66,6 +66,10 @@ The charts are drawn from [data/](data/README.md) by `bin/readme-charts.py`. Mor
 
 ## News
 
+- **2026-12-29: the hardest task, L3b, stays unsolved on the MI50.** Qwen4-35B-A3B and Agent-Venus at effort xhigh and Cascade 3 with
+  thinking on all failed it, one run each. Details: [L3b on the MI50](#l3b-on-the-mi50).
+- **2026-12-29: correction.** We wrote that Claude Code's `Agent` and `Workflow` tools were both blocked in our "subagents off" runs.
+  `Workflow` was still offered in most of them. No model called it: see [the correction](#correction-workflow-was-still-offered).
 - **2026-12-29: two new models, neither better than what we had.** On one AMD MI50 32 GB with llama.cpp,
   [Agent-Venus-35BA3B](https://huggingface.co/inclusionAI/Agent-Venus-35BA3B) and
   [Nemotron-Labs-Cascade-3-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B) each solved 5 of 7 tasks
@@ -231,9 +235,11 @@ ChatGPT logins still enter it. See [API keys and network isolation](#api-keys-an
 | Swift 1.5 (Qwen3.8-Flash-Next fine-tune) IQ3_S, Strata, subagents off | Claude Code | 5/6 | 0 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 240 min | 74.6M | 497k | $0 local |
 | Qwen4-35B-A3B UD-Q4_K_XL, Strata, subagents off | Claude Code | 5/6 | 0 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 184 min | 92.6M | 637k | $0 local |
 | Swift-Qwen4-35B-A3B Q4_K_XL, Strata, subagents off | Claude Code | 5/6 | 0 | **L1a** **L1b** **L2a** **L2b** **L3a** ~~L3b~~ | 201 min | 60.7M | 453k | $0 local |
-| *Local, December 28–29, second home PC (one AMD MI50 32 GB), limits ×5, effort high, 262K context, one run per task:* | | | | | | | | |
-| Nemotron-Labs-Cascade-3-30B-A3B Q4_K_M, llama.cpp, subagents off | Claude Code | 3/3 | 0 | **L1a** **L1b** **L2a** | 88 min | 53.7M | 279k | $0 local |
+| *Local, December 28–29, second home PC (one AMD MI50 32 GB), limits ×5, effort high unless noted, 262K context, one run per task:* | | | | | | | | |
+| Nemotron-Labs-Cascade-3-30B-A3B Q4_K_M, llama.cpp, subagents off | Claude Code | 3/4 | 0 | **L1a** **L1b** **L2a** ~~L3b~~ | 120 min | 76.0M | 370k | $0 local |
 | Agent-Venus-35BA3B (Qwen4 fine-tune) Q4_K_M, llama.cpp, subagents off | Claude Code | 2/3 | 0 | **L1a** ~~L1b~~ **L2a** | 53 min | 15.6M | 153k | $0 local |
+| Agent-Venus-35BA3B Q4_K_M, llama.cpp, subagents off, effort **xhigh** | Claude Code | 0/1 | 0 | ~~L3b~~ | 29 min | 14.4M | 56k | $0 local |
+| Qwen4-35B-A3B UD-Q4_K_XL, llama.cpp, subagents off, effort **xhigh** | Claude Code | 0/1 | 0 | ~~L3b~~ | 58 min | 26.2M | 168k | $0 local |
 
 *Solved* means all hidden acceptance tests (fail→pass) and regression tests (pass→pass) pass. A run stopped at
 the time limit is graded on whatever its working tree held at that moment; *at limit* counts those.
@@ -399,7 +405,7 @@ also differ in whether **subagents** were on, so the rows are not a like-for-lik
 |---|---|
 | Mistral 5 Nano Compact | NemoChonk-Nano-95B-A7B, MoE, 7B active per token, as the Strata engine's `Compact` pack with DMTP5 draft heads (`--spec 1`). Both GPUs: 73% of the experts in VRAM, the rest in pinned RAM. One slot. Model-card sampling (T 1.0, top_p 1.0, min_p 0.005). Subagents **on** (the harness default) |
 | Mistral 5 Nano Ultra | the same model as Strata's larger `Ultra` pack (50.7 GB), same server flags; 52% of the experts in VRAM. Run only on L2b, L3a and L3b. The server kept the model id `nemochonk-compact` so the harness stayed unchanged; the published records say `nemochonk-ultra` |
-| Muse Glimmer 1.5 30B | dense 30B, [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) INT4 Q4_K with its DFlash-2 drafter (`--spec-type draft-dflash --spec-draft-n-max 15`), llama.cpp CUDA (9b63a3c5), both GPUs, f16 KV cache, one slot, stock chat template, model-card sampling (T 1.0, top_p 0.95, top_k 64). Subagents **off**: the run's sandbox disallowed Claude Code's `Agent` and `Workflow` tools |
+| Muse Glimmer 1.5 30B | dense 30B, [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) INT4 Q4_K with its DFlash-2 drafter (`--spec-type draft-dflash --spec-draft-n-max 15`), llama.cpp CUDA (9b63a3c5), both GPUs, f16 KV cache, one slot, stock chat template, model-card sampling (T 1.0, top_p 0.95, top_k 64). Subagents **off**: the run's sandbox disallowed Claude Code's `Agent` tool. `Workflow` was still offered but never called ([correction](#correction-workflow-was-still-offered)) |
 
 - **Mistral 5 Nano Compact** solved L1a (4.7 min), L1b (15 min), L2a (15 min) and L3a (106 min). L3b failed: the
   agent ended by itself at 84 min with a patch the hidden test rejects. L2b was stopped at its 150-min time box with a
@@ -501,6 +507,29 @@ Agent-Venus used its MTP draft head (2 tokens at a time). Cascade 3 ran without 
 - **Caches.** These runs used a patched sandbox, unlike this repository's `bin/sandbox.sh` (see below). In SMOKE-4 both Go caches were
   hidden. In L1a, L1b and L2a the agent got a private build cache made from the task's starting code, and the abapGit archives in the
   module cache were replaced with empty files.
+
+### L3b on the MI50
+
+December 29, same PC, engine build, context and time limits as above. L3b is the hardest task; its limit was 3 hours. No run reached it.
+
+| Model | Engine | Effort | L3b | Time | Output tokens |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B UD-Q4_K_XL | llama.cpp, MI50 | xhigh | failed | 58 min | 168k |
+| Agent-Venus-35BA3B Q4_K_M | llama.cpp, MI50 | xhigh | failed | 29 min | 56k |
+| Cascade 3 30B-A3B Q4_K_M | llama.cpp, MI50 | thinking on (it has no effort levels) | failed | 32 min | 91k |
+| *For comparison, December 24:* Qwen4-35B-A3B UD-Q4_K_XL | Strata, i7 | high | failed | 41 min | 107k |
+
+- **Qwen4 and Agent-Venus** ended by themselves and failed the same hidden check: an anonymous readonly field lost its metadata.
+- **Qwen4 at high** failed that check and one more. The engine and the PC changed together with the effort, so this does not show that
+  xhigh helped.
+- **Cascade 3** ran out of context. Claude Code asked it three times to summarise the session and got no summary; the code it left does not compile.
+
+### Correction: Workflow was still offered
+
+"Subagents off" was meant to block two Claude Code tools, `Agent` and `Workflow`. `Agent` was blocked, but `Workflow` was still offered in the
+December 23–24 runs of Muse Glimmer 1.5, Swift 1.5, Qwen4 and Swift-Qwen4 on i7, and in the L1a, L1b and L2a runs of Agent-Venus and Cascade 3.
+We searched the recorded traffic of all these runs: no model called either tool, so no subagents ran and the results stand.
+In the L3b runs above, `Workflow` was blocked too.
 
 ### Leaks through the Go caches
 

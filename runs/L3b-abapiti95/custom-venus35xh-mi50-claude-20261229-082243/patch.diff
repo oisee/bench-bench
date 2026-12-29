@@ -1,0 +1,258 @@
+diff --git a/tsfront/anonymous_literal_test.go b/tsfront/anonymous_literal_test.go
+new file mode 100644
+index 0000000..567685b
+--- /dev/null
++++ b/tsfront/anonymous_literal_test.go
+@@ -0,0 +1,68 @@
++package tsfront
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/oisee/abapiti/hir"
++	"github.com/oisee/abapiti/hir/abap"
++	gohir "github.com/oisee/abapiti/hir/golang"
++)
++
++func TestAnonymousObjectLiterals(t *testing.T) {
++	cases := []struct {
++		name   string
++		source string
++	}{
++		{name: "return", source: `export class Probe { run(): { value: string } { return { value: "x" }; } }`},
++		{name: "assignment", source: `export class Probe { run(): void { const value = { value: "x" }; } }`},
++		{name: "argument", source: `export class Probe { run(): void { this.take({ value: "x" }); } take(value: { value: string }): void {} }`},
++		{name: "nested", source: `export class Probe { run(): { outer: { value: string }, count: number } { return { outer: { value: "x" }, count: 1 }; } }`},
++		{name: "union", source: `export class Probe { run(): void { this.take({ a: "x" }); } take(value: { a: string } | { b: number }): void {} }`},
++		{name: "optional", source: `export class Probe { run(): { value?: string } { return {}; } }`},
++		{name: "record", source: `export class Probe { run(): Record<string, number> { return { value: 1 }; } }`},
++		{name: "readonly_view", source: `export class Probe { run(): void { const value: Readonly<{ value: string }> = { value: "x" }; this.take(value); } take(value: { value: string }): void {} }`},
++		{name: "empty_return", source: `export class Probe { run(): {} { return {}; } }`},
++		{name: "empty_assignment", source: `export class Probe { run(): void { const value = {}; value; } }`},
++		{name: "empty_nested", source: `export class Probe { run(): { value: string; nested: {} } { return { value: "x", nested: {} }; } }`},
++		{name: "empty_union", source: `export class Probe { run(): void { this.take({}); } take(value: { a?: string } | { b: number }): void {} }`},
++		{name: "empty_readonly_union", source: `export class Probe { run(): void { this.take({}); } take(value: Readonly<{ a?: string }> | { b: number }): void {} }`},
++		{name: "empty_record_union", source: `export class Probe { run(): void { this.take({}); } take(value: Record<string, number> | { a?: string }): void {} }`},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			prog, diags := lowerProbe(t, sourceProbe(t, tc.source))
++			if hasBlocking(diags) {
++				t.Fatalf("blocking diagnostics: %v", diags)
++			}
++			if errs := hir.Verify(prog); len(errs) != 0 {
++				t.Fatal(errs)
++			}
++			if _, err := abap.Emit(prog); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := gohir.Emit(prog); err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
++}
++
++func TestAnonymousObjectLiteralShapeReuse(t *testing.T) {
++	prog, diags := lowerProbe(t, sourceProbe(t, `export class Probe {
++		first(): { alpha: string; beta: number; gamma?: boolean } { return { alpha: "x", beta: 1 }; }
++		second(): { beta: number; gamma?: boolean; alpha: string } { return { beta: 1, alpha: "x" }; }
++	}`))
++	if hasBlocking(diags) {
++		t.Fatalf("blocking diagnostics: %v", diags)
++	}
++	var shapes []string
++	for _, c := range prog.Classes {
++		if strings.HasPrefix(c.Name, "shape.") {
++			shapes = append(shapes, c.Name)
++		}
++	}
++	if len(shapes) != 1 {
++		t.Fatalf("reordered fields did not share one shape: %v", shapes)
++	}
++}
+diff --git a/tsfront/lower_expr.go b/tsfront/lower_expr.go
+index c57868d..3f126fd 100644
+--- a/tsfront/lower_expr.go
++++ b/tsfront/lower_expr.go
+@@ -2130,6 +2130,20 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 			}
+ 		}
+ 	}
++	props := n.AsObjectLiteralExpression().Properties.Nodes
++	if target == nil && len(props) == 0 {
++		// The checker's type at an empty literal can be a fresh anonymous
++		// type even when its contextual type is a union. Consult the latter
++		// before mapping that fresh type to an unrelated empty shape.
++		if contextual, ok := l.emptyUnionShape(n, l.ck.GetContextualType(n, 0)); ok {
++			if contextual.Kind == hir.OrderedMap {
++				return l.recordLiteral(n, contextual)
++			}
++			if value, ok := l.emptyClassExpr(n, shapeClassOf(l.out.Classes, contextual)); ok {
++				return value
++			}
++		}
++	}
+ 	if target == nil {
+ 		// Without a hint, derive the shape from the checker's type of the
+ 		// literal (a synthesized shape class or a record map).
+@@ -2147,37 +2161,21 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 	if target == nil {
+ 		// An empty literal with a shape hint constructs the shape with
+ 		// absent optionals; a synthesized checker shape otherwise.
+-		props := n.AsObjectLiteralExpression().Properties.Nodes
+ 		if len(props) == 0 {
+ 			if hint.Kind == hir.ClassRef {
+ 				for _, c := range l.out.Classes {
+-					if c.Name != hint.Name || c.Ctor == nil {
+-						continue
+-					}
+-					args := []*hir.Expr{}
+-					ok := true
+-					for _, p := range c.Ctor.Params {
+-						if p.Type.Kind != hir.Optional {
+-							ok = false
+-							break
++					if c.Name == hint.Name {
++						if value, ok := l.emptyClassExpr(n, c); ok {
++							return value
+ 						}
+-						args = append(args, &hir.Expr{Kind: hir.Lit, Type: p.Type})
+-					}
+-					if ok {
+-						return &hir.Expr{Kind: hir.New, Node: l.node(n), Type: hir.Ref(c.Name), Args: args}
+ 					}
+ 				}
+ 			}
+ 			if t := l.ck.GetTypeAtLocation(n); t != nil && t.Symbol() == nil {
+ 				if c := l.synthFromProperties(n, l.ck.GetPropertiesOfType(t)); c != nil {
+-					args := []*hir.Expr{}
+-					for _, p := range c.Ctor.Params {
+-						if p.Type.Kind != hir.Optional {
+-							return nil
+-						}
+-						args = append(args, &hir.Expr{Kind: hir.Lit, Type: p.Type})
++					if value, ok := l.emptyClassExpr(n, c); ok {
++						return value
+ 					}
+-					return &hir.Expr{Kind: hir.New, Node: l.node(n), Type: hir.Ref(c.Name), Args: args}
+ 				}
+ 			}
+ 		}
+@@ -2185,7 +2183,6 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 		return nil
+ 	}
+ 	ctor := target.Ctor
+-	props := n.AsObjectLiteralExpression().Properties.Nodes
+ 	args := make([]*hir.Expr, len(ctor.Params))
+ 	for i := range args {
+ 		if ctor.Params[i].Type.Kind == hir.Optional {
+@@ -2280,6 +2277,53 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 	return &hir.Expr{Kind: hir.New, Node: l.node(n), Type: hir.Ref(target.Name), Args: args}
+ }
+ 
++// emptyClassExpr constructs a class with absent optional parameters. A class
++// with a required parameter cannot be built from an empty literal.
++func (l *lowerer) emptyClassExpr(n *ast.Node, c *hir.Class) (*hir.Expr, bool) {
++	if c == nil || c.Ctor == nil {
++		return nil, false
++	}
++	args := make([]*hir.Expr, len(c.Ctor.Params))
++	for i, p := range c.Ctor.Params {
++		if p.Type.Kind != hir.Optional {
++			return nil, false
++		}
++		args[i] = &hir.Expr{Kind: hir.Lit, Type: p.Type}
++	}
++	return &hir.Expr{Kind: hir.New, Node: l.node(n), Type: hir.Ref(c.Name), Args: args}, true
++}
++
++// emptyUnionShape maps the constituents of an empty literal's contextual type
++// independently. The first all-optional class or record can accept the literal;
++// null and undefined are not object-layout candidates.
++func (l *lowerer) emptyUnionShape(n *ast.Node, contextual *checker.Type) (hir.Type, bool) {
++	if contextual == nil || !contextual.IsUnion() {
++		return hir.Type{}, false
++	}
++	savedHint := l.hint
++	defer func() { l.hint = savedHint }()
++	for _, part := range contextual.AsUnionOrIntersectionType().Types() {
++		if part == nil || part.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined) != 0 {
++			continue
++		}
++		before := len(l.diags)
++		mapped := l.mapCheckerType(n, part)
++		if hasBlocking(l.diags[before:]) || mapped.Kind == hir.Void {
++			l.diags = l.diags[:before]
++			continue
++		}
++		if mapped.Kind == hir.OrderedMap {
++			return mapped, true
++		}
++		if mapped.Kind == hir.ClassRef {
++			if _, ok := l.emptyClassExpr(n, shapeClassOf(l.out.Classes, mapped)); ok {
++				return mapped, true
++			}
++		}
++	}
++	return hir.Type{}, false
++}
++
+ // shapeClassOf finds the lowered class of a shape type reference.
+ func shapeClassOf(classes []*hir.Class, t hir.Type) *hir.Class {
+ 	if t.Kind != hir.ClassRef {
+diff --git a/tsfront/lower_types.go b/tsfront/lower_types.go
+index a697fe5..c64d102 100644
+--- a/tsfront/lower_types.go
++++ b/tsfront/lower_types.go
+@@ -3,6 +3,7 @@ package tsfront
+ import (
+ 	"crypto/sha256"
+ 	"fmt"
++	"sort"
+ 	"strings"
+ 
+ 	"github.com/oisee/abapiti/hir"
+@@ -548,8 +549,9 @@ func (l *lowerer) mapCheckerType(n *ast.Node, t *checker.Type) hir.Type {
+ 			l.diags = l.diags[:before]
+ 		}
+ 		// Anonymous object shapes (fresh literal types included): synthesize
+-		// from the members.
+-		if props := l.ck.GetPropertiesOfType(t); len(props) > 0 {
++		// from the members. An empty anonymous type has the same structural
++		// representation as an empty object literal.
++		if props := l.ck.GetPropertiesOfType(t); len(props) > 0 || l.ck.IsEmptyAnonymousObjectType(t) {
+ 			if c := l.synthFromProperties(n, props); c != nil {
+ 				return hir.Ref(c.Name)
+ 			}
+@@ -569,8 +571,8 @@ func (l *lowerer) mapCheckerType(n *ast.Node, t *checker.Type) hir.Type {
+ // synthFromProperties builds a shape class from a list of property symbols.
+ func (l *lowerer) synthFromProperties(n *ast.Node, props []*ast.Symbol) *hir.Class {
+ 	var fields []hir.Field
+-	var identity strings.Builder
+ 	for _, p := range props {
++		// Required and optional reference properties have one physical layout.
+ 		before := len(l.diags)
+ 		pt := l.ck.GetTypeOfSymbol(p)
+ 		var ft hir.Type
+@@ -593,9 +595,17 @@ func (l *lowerer) synthFromProperties(n *ast.Node, props []*ast.Symbol) *hir.Cla
+ 			ft = hir.T(hir.Optional, ft)
+ 		}
+ 		fields = append(fields, hir.Field{Node: l.node(n), Name: p.Name, Type: ft})
+-		fmt.Fprintf(&identity, "%q:%s;", p.Name, ft.String())
+ 	}
+-	// Required and optional reference properties have one physical layout.
++
++	var identity strings.Builder
++	// A literal's property spelling order is not part of its shape. Sort a
++	// copy for the structural digest so equivalent declarations also agree if
++	// they are synthesized in different orders.
++	identityFields := append([]hir.Field(nil), fields...)
++	sort.Slice(identityFields, func(i, j int) bool { return identityFields[i].Name < identityFields[j].Name })
++	for _, f := range identityFields {
++		fmt.Fprintf(&identity, "%q:%s;", f.Name, f.Type.String())
++	}
+ 	// Reuse the existing shape; the checker narrows required reads at use sites.
+ 	for _, c := range l.out.Classes {
+ 		if (!strings.HasPrefix(c.Name, "shape.") && !l.shapeLike[c.Name]) || len(c.Fields) != len(fields) || c.Ctor == nil {

@@ -1,0 +1,124 @@
+diff --git a/tsfront/lower_expr.go b/tsfront/lower_expr.go
+index c57868d..7967c06 100644
+--- a/tsfront/lower_expr.go
++++ b/tsfront/lower_expr.go
+@@ -2130,13 +2130,51 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 			}
+ 		}
+ 	}
++	if target == nil {
++		// The hint names no lowered class (an opaque reference or no hint at
++		// all): the checker's contextual type still describes the written
++		// target. Map it to the shape class the literal constructs or to the
++		// record map it fills; a union context selects the constituent whose
++		// fields the literal satisfies. Notes survive; blocking diagnostics
++		// discard the attempt.
++		if ct := l.ck.GetContextualType(n, 0); ct != nil && ct != l.ck.GetTypeAtLocation(n) {
++			before := len(l.diags)
++			mapped := l.mapCheckerType(n, ct)
++			if mapped.Kind == hir.Optional && len(mapped.Args) == 1 {
++				mapped = mapped.Args[0]
++			}
++			if mapped.Kind == hir.InterfaceRef {
++				if part, ok := l.unionShapeFor(n, mapped); ok {
++					mapped = part
++				}
++			}
++			if hasBlocking(l.diags[before:]) {
++				l.diags = l.diags[:before]
++			} else {
++				switch {
++				case mapped.Kind == hir.OrderedMap && len(mapped.Args) == 2:
++					return l.recordLiteral(n, mapped)
++				case mapped.Kind == hir.Dynamic:
++					return l.dynamicRecordLiteral(n)
++				case mapped.Kind == hir.ClassRef:
++					target = l.classByName(mapped.Name)
++				}
++				if target != nil {
++					hint = mapped
++					l.hint = mapped
++				} else {
++					l.diags = l.diags[:before]
++				}
++			}
++		}
++	}
+ 	if target == nil {
+ 		// Without a hint, derive the shape from the checker's type of the
+ 		// literal (a synthesized shape class or a record map).
+ 		if t := l.ck.GetTypeAtLocation(n); t != nil {
+ 			before := len(l.diags)
+ 			mapped := l.mapCheckerType(n, t)
+-			if len(l.diags) == before && mapped.Kind != hir.Void {
++			if !hasBlocking(l.diags[before:]) && mapped.Kind != hir.Void {
+ 				l.hint = mapped
+ 				target = shapeClassOf(l.out.Classes, mapped)
+ 			} else {
+@@ -2168,7 +2206,10 @@ func (l *lowerer) objectLiteral(n *ast.Node) *hir.Expr {
+ 					}
+ 				}
+ 			}
+-			if t := l.ck.GetTypeAtLocation(n); t != nil && t.Symbol() == nil {
++			// A fresh object-literal type carries the \xfeobject symbol; it
++			// names no declaration, so its (empty) member list still gives
++			// the structural shape.
++			if t := l.ck.GetTypeAtLocation(n); t != nil && (t.Symbol() == nil || t.Symbol().Flags&ast.SymbolFlagsObjectLiteral != 0) {
+ 				if c := l.synthFromProperties(n, l.ck.GetPropertiesOfType(t)); c != nil {
+ 					args := []*hir.Expr{}
+ 					for _, p := range c.Ctor.Params {
+diff --git a/tsfront/lower_lsp.go b/tsfront/lower_lsp.go
+index 6ffe723..17c199a 100644
+--- a/tsfront/lower_lsp.go
++++ b/tsfront/lower_lsp.go
+@@ -56,6 +56,12 @@ func (l *lowerer) lspCall(n, receiver *ast.Node, method string) (*hir.Expr, bool
+ 	if !l.lspSymbol(sym) {
+ 		return nil, false
+ 	}
++	if sym.Flags&ast.SymbolFlagsProperty != 0 {
++		// A member of an external type (WorkspaceEdit.documentChanges), not a
++		// declaration-merged namespace: a call on its value lowers through the
++		// ordinary receiver path, never as a library constructor.
++		return nil, false
++	}
+ 	name := sym.Name
+ 	args := n.Arguments()
+ 	supported := (name == "Position" && method == "create" && len(args) == 2) ||
+diff --git a/tsfront/lower_types.go b/tsfront/lower_types.go
+index a697fe5..40dc658 100644
+--- a/tsfront/lower_types.go
++++ b/tsfront/lower_types.go
+@@ -548,11 +548,18 @@ func (l *lowerer) mapCheckerType(n *ast.Node, t *checker.Type) hir.Type {
+ 			l.diags = l.diags[:before]
+ 		}
+ 		// Anonymous object shapes (fresh literal types included): synthesize
+-		// from the members.
++		// from the members. A bare empty type (`{}`) gets the zero-field
++		// shape every equivalent empty layout reuses; callable types and
++		// index-signature types keep their own handling (or stay blocking),
++		// never a record shape of their members.
+ 		if props := l.ck.GetPropertiesOfType(t); len(props) > 0 {
+ 			if c := l.synthFromProperties(n, props); c != nil {
+ 				return hir.Ref(c.Name)
+ 			}
++		} else if len(l.ck.GetIndexInfosOfType(t)) == 0 && len(l.ck.GetSignaturesOfType(t, checker.SignatureKindCall)) == 0 {
++			if c := l.synthFromProperties(n, nil); c != nil {
++				return hir.Ref(c.Name)
++			}
+ 		}
+ 		l.diagf(n, "unsupported-type", "checker type %s is not a lowered declaration", l.ck.TypeToString(t))
+ 		return hir.T(hir.Void)
+@@ -645,9 +652,11 @@ func (l *lowerer) synthFromProperties(n *ast.Node, props []*ast.Symbol) *hir.Cla
+ 	}
+ 	// A data object with a subset of a data interface's fields (the rest
+ 	// optional) is that data interface with the others absent: plain
+-	// objects have no identity of their own.
++	// objects have no identity of their own. An empty member list keeps its
++	// own zero-field shape instead: it is a subset of every all-optional
++	// interface, and which one it became would be arbitrary.
+ 	for _, c := range l.out.Classes {
+-		if !l.shapeLike[c.Name] || c.Ctor == nil || len(c.Fields) <= len(fields) {
++		if len(fields) == 0 || !l.shapeLike[c.Name] || c.Ctor == nil || len(c.Fields) <= len(fields) {
+ 			continue
+ 		}
+ 		matched := 0
