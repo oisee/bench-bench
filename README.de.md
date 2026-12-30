@@ -31,8 +31,14 @@ Weitere Diagramme und Details stehen im [englischen README](README.md#tldr).
 
 ## Schnellstart
 
-Benötigt werden Linux (auch WSL2), Docker, ein Modellendpunkt und das separat verteilte ABAP-Aufgabenpaket
-(bei den Verantwortlichen erhältlich). `PACKAGE_ROOT` muss auf das vollständige Paket einschließlich `repo/`
+Benötigt werden Linux (auch WSL2), Docker, ein Modellendpunkt und das ABAP-Aufgabenpaket.
+
+**Das Paket liegt nicht in diesem Repository.** Es enthält die Aufgaben, die versteckten Tests und die richtigen Lösungen. Wären sie
+öffentlich, könnten Modelle die Lösungen nachschlagen, und der Vergleich wäre wertlos. Wer das Paket braucht, schreibt
+[@oisee](https://github.com/oisee), von dem dieses Repository stammt, in den [Issues](https://github.com/oisee/bench-bench/issues).
+Für die sechs PR-6-Aufgaben ist es nicht nötig: Ihre Beschreibungen liegen in `tasks/` ([Anleitung](README.md#quick-start-run-your-own-model)).
+
+`PACKAGE_ROOT` muss auf das vollständige Paket einschließlich `repo/`
 zeigen. Das Ausgabeverzeichnis muss für UID 1000 beschreibbar sein; der Host muss die von bubblewrap benötigten
 Namespaces erlauben. Nach dem Klonen des Repositorys im Hauptverzeichnis ausführen:
 
@@ -63,7 +69,7 @@ Die Aufgabensätze werden in getrennten Ergebnistabellen ausgewertet:
   `L3b-abapiti95`. [Aufgabenübersicht](README.md#the-tasks).
 - **Native ABAP-Aufgaben:** ein separates Paket mit 337 Aufgaben aus abapGit, open-abap-core, open-abap-apc,
   open-steamgate (osg), osg-demo, pia, zllm, zork-abap, zvdb und zmjs. Die Quellen verteilen sich auf älteren
-  öffentlichen Code (190), neuen Code (109) und eigene öffentliche Repositorys des Maintainers (38).
+  öffentlichen Code (190), neuen Code (109) und öffentliche Repositorys von @oisee (38).
   Bei **L0 infill** fehlt eine Zeile, ein Block oder ein Anweisungsrumpf innerhalb einer Methode;
   bei **L1** ist eine ganze Methode zu ergänzen. Bewertet wird nur der Rumpf der Zielmethode: Er wird in
   die Originalquellen eingesetzt und mit verdeckten Tests geprüft. Eine zusätzliche Prüfung mit falschen
@@ -71,7 +77,7 @@ Die Aufgabensätze werden in getrennten Ergebnistabellen ausgewertet:
   Umfang der Stufen: **ember / SMOKE-4 (4)**, **SMOKE (12)**, **MEDIUM (69 in v2.2–v2.3; 54 ab v2.4)**,
   **FULL (337)**. Aufgaben sind versioniert (`id@n`); jeder Lauf hält die Umgebungsversion fest
   (v2.3 = env 3). Dieses Repository enthält den [Adapter](bin/abap-tasks.sh) und
-  [dessen Anleitung](tasks-abap/README.md); das Paket wird separat verteilt.
+  [dessen Anleitung](tasks-abap/README.md); das Paket ist nicht veröffentlicht ([warum und wie man es bekommt](#schnellstart)).
 - **Weitere ABAP-Sätze mit eigenen Tabellen:** agentic umfasst 10 Aufgaben aus echten zusammengeführten
   Änderungen, Stufen L1–L3, mit 30–60 Minuten Zeitlimit. synthetic umfasst 15 Aufgaben mit eingebauten
   Fehlern oder entfernten Funktionen. Zur Bewertung dienen die Tests der Änderung, aus der Referenzlösung

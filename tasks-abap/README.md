@@ -14,7 +14,8 @@ adapter:
   - `full`: every task.
   - A family is task type × source group (old public, own public, recent) × repository.
 
-How to use it (needs the package; ask the maintainers):
+How to use it. You need the package, which is not public because it holds the hidden tests and the answers. To get it, write to
+[@oisee](https://github.com/oisee) in [Issues](https://github.com/oisee/bench-bench/issues).
 
 ```bash
 export ABAP_TASKS=~/dev/abap-tasks/<sha> ABAP_TASKS_REPO=~/dev/abap-tasks/repo

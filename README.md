@@ -117,7 +117,9 @@ The charts are drawn from [data/](data/README.md) by `bin/readme-charts.py`. Mor
 **Choose a task set; compare results within that set.** The harnesses are Claude Code, Codex and Pi.
 No SAP system is needed. To run your own model, start with the Docker image and `bin/abap-bench` in
 [One-command native ABAP runs](#one-command-native-abap-runs); add `--port` for a live progress page.
-The native ABAP package is distributed separately; this repository contains its adapter.
+The native ABAP tasks need a package that is not in this repository: it holds the tasks, the hidden tests and the correct answers, and
+publishing it would let models look the answers up. To get it, write to the author, [@oisee](https://github.com/oisee), in
+[Issues](https://github.com/oisee/bench-bench/issues). The six PR-6 tasks do not need it: see [Quick start](#quick-start-run-your-own-model).
 
 - **PR-6:** six tasks from real merged pull requests, at levels L1–L3. The agent gets the repository at
   the PR's parent commit and a brief, then implements the change within a time limit. The PR's own
@@ -125,7 +127,7 @@ The native ABAP package is distributed separately; this repository contains its 
   `L2b-abapiti87`, `L3a-minz39`, `L3b-abapiti95`; see [The tasks](#the-tasks).
 - **Native ABAP:** 337 tasks from abapGit, open-abap-core, open-abap-apc, open-steamgate (osg), osg-demo,
   pia, zllm, zork-abap, zvdb and zmjs. The source groups are old public code (190), fresh code (109), and
-  the maintainer's own public repositories (38). **L0 infill** restores a missing line, block or body
+  the benchmark author's own public repositories (38). **L0 infill** restores a missing line, block or body
   inside a method; **L1** completes a whole method. Hidden tests grade only the target method body,
   spliced into the original sources. A wrong-answer gate checks that the grader rejects incorrect answers.
   Tiers: **ember / SMOKE-4 (4)**, **SMOKE (12)**, **MEDIUM (69 in v2.2–v2.3; 54 from v2.4)**,
@@ -694,7 +696,7 @@ repositories under their own licenses.
 ## Native ABAP tasks
 
 A second, larger task set, the native ABAP tasks: holes cut into real ABAP code and graded by its own ABAP Unit
-tests, with tiers smoke (12 tasks), medium (69) and full (337). The tasks come from a separately distributed package;
+tests, with tiers smoke (12 tasks), medium (69) and full (337). The tasks come from a package that is not public ([why, and how to get it](#tasks-and-tools));
 bench-bench has only the adapter ([tasks-abap/README.md](tasks-abap/README.md)). These results are kept apart from
 the six-task tables.
 
